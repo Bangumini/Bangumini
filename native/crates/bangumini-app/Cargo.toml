@@ -1,0 +1,16 @@
+[package]
+name = "bangumini-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+bangumini-core.workspace = true
+bangumini-platform.workspace = true
+bangumini-ui.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
