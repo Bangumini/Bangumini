@@ -43,6 +43,7 @@ pub struct ShortcutContext {
     pub is_editable: bool,
     pub text_input_has_value: bool,
     pub in_airing_offset_control: bool,
+    pub is_ime_composing: bool,
 }
 
 impl ShortcutContext {
@@ -71,7 +72,13 @@ impl ShortcutContext {
             is_editable: is_input,
             text_input_has_value,
             in_airing_offset_control,
+            is_ime_composing: false,
         }
+    }
+
+    pub fn with_ime_composing(mut self, composing: bool) -> Self {
+        self.is_ime_composing = composing;
+        self
     }
 }
 
@@ -700,5 +707,24 @@ mod tests {
         // 普通详情页上下文 -> 命中页面 ArrowLeft
         dispatch_key(&reg.borrow(), &arrow_left);
         assert_eq!(page_hits.get(), 1);
+    }
+
+    #[test]
+    fn shortcut_context_tracks_ime_composing_and_text_input_flags() {
+        let keystroke = Keystroke::parse("escape").unwrap();
+        let event = KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let ctx = ShortcutContext::from_gpui_event(&event, true, false, true, false)
+            .with_ime_composing(true);
+        assert_eq!(ctx.key, "Escape");
+        assert!(ctx.is_input);
+        assert!(ctx.is_text_input);
+        assert!(!ctx.is_select);
+        assert!(ctx.text_input_has_value);
+        assert!(!ctx.in_airing_offset_control);
+        assert!(ctx.is_ime_composing);
     }
 }

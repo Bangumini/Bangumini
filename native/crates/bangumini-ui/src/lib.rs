@@ -11,6 +11,8 @@ use std::rc::Rc;
 
 use async_channel::{Receiver, Sender};
 use bangumini_platform::win32_window::WindowVisibilityState;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::AnyInputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement,
@@ -59,6 +61,7 @@ pub struct BanguminiRootView {
     barrier_capture_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     barrier_bubble_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     dock_esc_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+    proxy_esc_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     layout_shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
@@ -89,6 +92,8 @@ impl BanguminiRootView {
             .detach();
         }
 
+        cx.observe(&app_state, |_, _, cx| cx.notify()).detach();
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -96,14 +101,15 @@ impl BanguminiRootView {
         let barrier_capture_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let barrier_bubble_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let dock_esc_handle = ShortcutRegistrationHandle::new(keymap.clone());
+        let proxy_esc_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let layout_shortcut_handle = ShortcutRegistrationHandle::new(keymap);
 
-        let layout = cx.new(|cx| LayoutView::new(app_state.clone(), cx));
+        let layout = cx.new(|cx| LayoutView::new(app_state.clone(), window, cx));
         let bootstrap = cx.new(|cx| AiringOffsetSyncBootstrap::new(app_state.clone(), cx));
         let pin_toggle = cx.new(|cx| WindowPinToggle::new(app_state.clone(), cx));
         let sync_queue_dock = cx.new(|cx| SyncQueueDock::new(app_state.clone(), cx));
         let update_prompt = cx.new(|cx| UpdatePrompt::new(app_state.clone(), cx));
-        let proxy_modal = cx.new(|cx| ProxyModal::new(app_state.clone(), cx));
+        let proxy_modal = cx.new(|cx| ProxyModal::new(app_state.clone(), window, cx));
 
         let login_page = cx.new(|cx| LoginPage::new(app_state.clone(), cx));
         let collections_page = cx.new(|cx| CollectionsPage::new(app_state.clone(), cx));
@@ -132,8 +138,24 @@ impl BanguminiRootView {
             barrier_capture_handle,
             barrier_bubble_handle,
             dock_esc_handle,
+            proxy_esc_handle,
             layout_shortcut_handle,
         };
+        let layout_for_focus = root.layout.clone();
+        let state_for_focus = root.app_state.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                let s = state_for_focus.read(cx);
+                let in_main = s.is_authenticated()
+                    && !s.is_bootstrap_blocked()
+                    && !s.is_proxy_modal_open()
+                    && !matches!(s.route(), Route::Login | Route::SubjectDetail(_) | Route::Settings);
+                if in_main {
+                    layout_for_focus.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }
+            }
+        })
+        .detach();
         root.sync_shell_shortcuts(cx);
         root
     }
@@ -142,11 +164,14 @@ impl BanguminiRootView {
         &self.app_state
     }
 
-    /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列 `Esc`、`20` 全局导航/隐藏/折叠）。
+    /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列/代理弹窗 `Esc`、`20` 全局导航/筛选调色板/隐藏/折叠）。
     fn sync_shell_shortcuts(&mut self, cx: &App) {
         let state_ref = self.app_state.read(cx);
         let blocked = state_ref.is_bootstrap_blocked();
         let dock_expanded = state_ref.is_sync_queue_expanded();
+        let proxy_open = state_ref.is_proxy_modal_open();
+        let palette_open = state_ref.is_filter_palette_open();
+        let is_search_route = *state_ref.route() == Route::Search;
         let in_main_layout = state_ref.is_authenticated()
             && !matches!(state_ref.route(), Route::Login | Route::SubjectDetail(_));
 
@@ -174,7 +199,7 @@ impl BanguminiRootView {
             },
         );
 
-        // 2. Priority 30: SyncQueueDock 展开态 Esc 收起面板
+        // 2. Priority 30: SyncQueueDock 展开态 & ProxyModal 弹窗 Esc 收起
         let state_for_dock = self.app_state.clone();
         self.dock_esc_handle.sync(
             vec![GpuiShortcutBinding::new(
@@ -190,63 +215,190 @@ impl BanguminiRootView {
             },
         );
 
-        // 3. Priority 20: Layout 全局 Esc / Tab / Ctrl+1..5 / Ctrl+ArrowUp/Down
+        let state_for_proxy = self.app_state.clone();
+        self.proxy_esc_handle.sync(
+            vec![GpuiShortcutBinding::new(
+                ShortcutSpec::key("Escape").stop_propagation(true),
+                Rc::new(move |_, _, cx| {
+                    state_for_proxy.update(cx, |s, cx| s.set_proxy_modal_open(false, cx));
+                }),
+            )],
+            ShortcutOptions {
+                enabled: proxy_open,
+                phase: KeyPhase::Bubble,
+                priority: PRIORITY_SYNC_QUEUE_DOCK,
+            },
+        );
+
+        // 3. Priority 20: Layout 全局 Esc / Tab / Ctrl+P / FilterPalette / Ctrl+1..5 / Ctrl+ArrowUp/Down / Ctrl+K / `/` / Search Enter
         let state_for_esc = self.app_state.clone();
+        let layout_for_esc = self.layout.clone();
         let state_for_tab = self.app_state.clone();
+        let state_for_palette_toggle = self.app_state.clone();
+        let layout_for_palette_toggle = self.layout.clone();
+        let state_for_palette_down = self.app_state.clone();
+        let state_for_palette_up = self.app_state.clone();
+        let state_for_palette_enter = self.app_state.clone();
+        let layout_for_palette_enter = self.layout.clone();
         let state_for_cycle = self.app_state.clone();
         let state_for_num = self.app_state.clone();
-        self.layout_shortcut_handle.sync(
-            vec![
-                GpuiShortcutBinding::new(
-                    ShortcutSpec::key("Escape").with_mod(false).with_alt(false),
-                    Rc::new(move |ctx, _, cx| {
-                        if ctx.is_text_input && ctx.text_input_has_value {
-                            return;
-                        }
-                        state_for_esc.update(cx, |s, cx| {
-                            if s.is_filter_palette_open() {
-                                s.set_filter_palette_open(false, cx);
-                            } else {
-                                s.hide_window();
+        let layout_for_ctrl_k = self.layout.clone();
+        let layout_for_slash = self.layout.clone();
+        let state_for_search_enter = self.app_state.clone();
+        let layout_for_search_enter = self.layout.clone();
+        let search_dirty_flag = self.layout.read(cx).search_query_dirty_flag();
+
+        let mut layout_bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("p").with_mod(true).stop_propagation(true),
+                Rc::new(move |_, window, cx| {
+                    let was_open = state_for_palette_toggle.read(cx).is_filter_palette_open();
+                    state_for_palette_toggle.update(cx, |s, cx| s.toggle_filter_palette(cx));
+                    if was_open {
+                        layout_for_palette_toggle.update(cx, |l, cx| l.focus_search_input(window, cx));
+                    }
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Escape")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .stop_propagation(true),
+                Rc::new(move |ctx, window, cx| {
+                    if state_for_esc.read(cx).is_filter_palette_open() {
+                        state_for_esc.update(cx, |s, cx| s.set_filter_palette_open(false, cx));
+                        layout_for_esc.update(cx, |l, cx| l.focus_search_input(window, cx));
+                        return;
+                    }
+                    if ctx.is_text_input && ctx.text_input_has_value {
+                        let layout_input = layout_for_esc.read(cx).search_input().clone();
+                        if let Some(focused) = window.focused_input(cx) {
+                            match focused {
+                                AnyInputState::Input(ent) if ent == layout_input => {
+                                    layout_for_esc.update(cx, |l, cx| l.clear_search_input(window, cx));
+                                }
+                                AnyInputState::Input(ent) => {
+                                    ent.update(cx, |i, cx| i.clean(window, cx));
+                                }
+                                AnyInputState::Textarea(ent) => {
+                                    ent.update(cx, |i, cx| i.clean(window, cx));
+                                }
+                                AnyInputState::Editor(ent) => {
+                                    ent.update(cx, |i, cx| i.clean(window, cx));
+                                }
+                                AnyInputState::Otp(_) => {}
                             }
-                        });
-                    }),
-                ),
-                GpuiShortcutBinding::new(
-                    ShortcutSpec::key("Tab").with_mod(false).with_alt(false),
-                    Rc::new(move |_, _, cx| {
-                        state_for_tab.update(cx, |s, cx| s.toggle_sidebar(cx));
-                    }),
-                ),
-                GpuiShortcutBinding::new(
-                    ShortcutSpec::keys(["ArrowUp", "ArrowDown"]).with_mod(true),
-                    Rc::new(move |ctx, _, cx| {
-                        let dir: isize = if ctx.key == "ArrowDown" { 1 } else { -1 };
-                        state_for_cycle.update(cx, |s, cx| {
-                            let cur = s.route().tab_index().unwrap_or(0) as isize;
-                            let len = Route::TABS.len() as isize;
-                            let next = (cur + dir).rem_euclid(len) as usize;
-                            s.navigate_tab(Route::TABS[next].clone(), cx);
-                        });
-                    }),
-                ),
-                GpuiShortcutBinding::new(
-                    ShortcutSpec::keys(["1", "2", "3", "4", "5"]).with_mod(true),
-                    Rc::new(move |ctx, _, cx| {
-                        let target = match ctx.key.as_str() {
-                            "1" => Some(Route::Collections),
-                            "2" => Some(Route::Calendar),
-                            "5" => Some(Route::NextSeason),
-                            "3" => Some(Route::Search),
-                            "4" => Some(Route::Settings),
-                            _ => None,
-                        };
-                        if let Some(route) = target {
-                            state_for_num.update(cx, |s, cx| s.navigate_tab(route, cx));
                         }
+                        return;
+                    }
+                    state_for_esc.read(cx).hide_window();
+                }),
+            ),
+        ];
+
+        if palette_open {
+            layout_bindings.extend([
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::key("ArrowDown").stop_propagation(true),
+                    Rc::new(move |_, _, cx| {
+                        state_for_palette_down.update(cx, |s, cx| s.move_filter_palette(1, cx));
                     }),
                 ),
-            ],
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::key("ArrowUp").stop_propagation(true),
+                    Rc::new(move |_, _, cx| {
+                        state_for_palette_up.update(cx, |s, cx| s.move_filter_palette(-1, cx));
+                    }),
+                ),
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::key("Enter").stop_propagation(true),
+                    Rc::new(move |_, window, cx| {
+                        state_for_palette_enter.update(cx, |s, cx| s.apply_filter_palette(None, cx));
+                        layout_for_palette_enter.update(cx, |l, cx| l.focus_search_input(window, cx));
+                    }),
+                ),
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::any()
+                        .prevent_default(false)
+                        .stop_propagation(true),
+                    Rc::new(|_, _, _| {}),
+                ),
+            ]);
+        }
+
+        layout_bindings.extend([
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Tab").with_mod(false).with_alt(false),
+                Rc::new(move |_, _, cx| {
+                    state_for_tab.update(cx, |s, cx| s.toggle_sidebar(cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::keys(["ArrowUp", "ArrowDown"]).with_mod(true),
+                Rc::new(move |ctx, _, cx| {
+                    let dir: isize = if ctx.key == "ArrowDown" { 1 } else { -1 };
+                    state_for_cycle.update(cx, |s, cx| {
+                        let cur = s.route().tab_index().unwrap_or(0) as isize;
+                        let len = Route::TABS.len() as isize;
+                        let next = (cur + dir).rem_euclid(len) as usize;
+                        s.navigate_tab(Route::TABS[next].clone(), cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::keys(["1", "2", "3", "4", "5"]).with_mod(true),
+                Rc::new(move |ctx, _, cx| {
+                    let target = match ctx.key.as_str() {
+                        "1" => Some(Route::Collections),
+                        "2" => Some(Route::Calendar),
+                        "5" => Some(Route::NextSeason),
+                        "3" => Some(Route::Search),
+                        "4" => Some(Route::Settings),
+                        _ => None,
+                    };
+                    if let Some(route) = target {
+                        state_for_num.update(cx, |s, cx| s.navigate_tab(route, cx));
+                    }
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k").with_mod(true).stop_propagation(true),
+                Rc::new(move |_, window, cx| {
+                    layout_for_ctrl_k.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("/")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(|ctx| !ctx.is_text_input && !ctx.is_select),
+                Rc::new(move |_, window, cx| {
+                    layout_for_slash.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Enter")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .with_shift(false)
+                    .stop_propagation(true)
+                    .stop_immediate_propagation(true)
+                    .when(move |ctx| is_search_route && ctx.is_text_input && search_dirty_flag.get()),
+                Rc::new(move |_, _, cx| {
+                    let val = layout_for_search_enter.read(cx).search_input_value(cx);
+                    layout_for_search_enter
+                        .read(cx)
+                        .search_query_dirty_flag()
+                        .set(false);
+                    state_for_search_enter.update(cx, |s, cx| {
+                        s.submit_search_query(val, cx);
+                    });
+                }),
+            ),
+        ]);
+
+        self.layout_shortcut_handle.sync(
+            layout_bindings,
             ShortcutOptions {
                 enabled: in_main_layout,
                 phase: KeyPhase::Bubble,
@@ -262,8 +414,40 @@ impl BanguminiRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ctx = ShortcutContext::from_gpui_event(event, false, false, false, false);
-        let keymap = self.app_state.read(cx).keymap().clone();
+        let focused_input = window.focused_input(cx);
+        let is_text_input = focused_input.is_some();
+        let text_input_has_value = focused_input
+            .as_ref()
+            .is_some_and(|inp| !inp.value(cx).is_empty());
+        let is_ime_composing = focused_input.as_ref().is_some_and(|inp| match inp {
+            AnyInputState::Input(s) => s.read(cx).is_composing(),
+            AnyInputState::Textarea(s) => s.read(cx).is_composing(),
+            AnyInputState::Editor(s) => s.read(cx).is_composing(),
+            AnyInputState::Otp(_) => false,
+        });
+
+        let (is_select, in_airing_offset_control, blocked, keymap) = {
+            let state = self.app_state.read(cx);
+            (
+                state.is_select_focused(window, cx),
+                state.is_in_airing_offset_control(window, cx),
+                state.is_bootstrap_blocked(),
+                state.keymap().clone(),
+            )
+        };
+
+        if is_ime_composing && !blocked {
+            return;
+        }
+
+        let ctx = ShortcutContext::from_gpui_event(
+            event,
+            is_text_input,
+            is_select,
+            text_input_has_value,
+            in_airing_offset_control,
+        )
+        .with_ime_composing(is_ime_composing);
         let outcome = keymap.borrow().dispatch_gpui_event(&ctx, phase, window, cx);
         if outcome.handled && (outcome.stop_propagation || outcome.stop_immediate_propagation) {
             cx.stop_propagation();
@@ -325,7 +509,6 @@ impl Render for BanguminiRootView {
                     .relative()
                     .size_full()
                     .child(self.login_page.clone())
-                    .child(self.proxy_modal.clone())
                     .into_any_element()
             } else if let Route::SubjectDetail(_) = route {
                 let mut detail_shell = div()
@@ -345,6 +528,9 @@ impl Render for BanguminiRootView {
                     Route::Settings => self.settings_page.clone().into_any_element(),
                     Route::Login | Route::SubjectDetail(_) => unreachable!(),
                 };
+                self.layout.update(cx, |layout, cx| {
+                    layout.sync_route_input(window, cx);
+                });
                 self.layout.read(cx).render_with_content(
                     active_page,
                     corner_overlay,
@@ -358,6 +544,7 @@ impl Render for BanguminiRootView {
                 .relative()
                 .size_full()
                 .child(wrapped)
+                .child(self.proxy_modal.clone())
                 .child(self.pin_toggle.clone())
                 .into_any_element()
         };

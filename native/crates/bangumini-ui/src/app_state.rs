@@ -69,7 +69,7 @@ use bangumini_platform::oauth_server::OAuthServer;
 use bangumini_platform::paths::AppPaths;
 use bangumini_platform::toast::PlatformNotifier;
 use bangumini_platform::win32_window::WindowVisibilityState;
-use gpui_kit::{Context, SharedString};
+use gpui_kit::{App, Context, FocusHandle, SharedString, Window};
 use serde_json::json;
 
 use crate::image_cache::{CoverImageCache, delete_cached_files};
@@ -129,6 +129,30 @@ pub struct RouteParams {
 pub struct RouteEntry {
     pub route: Route,
     pub params: RouteParams,
+}
+
+/// FilterPalette 类型（对应 `Layout.tsx` `FilterPaletteKind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPaletteKind {
+    Search,
+    Collections,
+    Calendar,
+    NextSeason,
+}
+
+/// FilterPalette 单项选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterPaletteOption {
+    pub value: String,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterPaletteConfig {
+    pub kind: FilterPaletteKind,
+    pub title: &'static str,
+    pub current_value: String,
+    pub options: Vec<FilterPaletteOption>,
 }
 
 /// UI 通知应用壳层 (`bangumini-app`) 执行的平台命令。
@@ -331,8 +355,12 @@ pub struct AppState {
     queue_snapshot: Vec<CollectionTask>,
     sync_queue_expanded: bool,
     filter_palette_open: bool,
+    filter_palette_index: usize,
     proxy_modal_open: bool,
     fetching_count: usize,
+    active_fetch_labels: Vec<&'static str>,
+    airing_offset_focus_handles: Vec<FocusHandle>,
+    select_focus_handles: Vec<FocusHandle>,
 
     airing_offsets: AiringOffsets,
     offset_sync_status: OffsetSyncStatus,
@@ -530,8 +558,12 @@ impl AppState {
             queue_snapshot: initial_queue,
             sync_queue_expanded: false,
             filter_palette_open: false,
+            filter_palette_index: 0,
             proxy_modal_open: false,
             fetching_count: 0,
+            active_fetch_labels: Vec::new(),
+            airing_offset_focus_handles: Vec::new(),
+            select_focus_handles: Vec::new(),
             airing_offsets: initial_offsets,
             offset_sync_status: initial_sync_status,
             available_update: None,
@@ -986,9 +1018,11 @@ impl AppState {
         self.route = route;
         self.route_params = RouteParams {
             collection_type: Some(CollectionType::Doing),
+            search_subject_type: Some(2),
             ..Default::default()
         };
         self.filter_palette_open = false;
+        self.filter_palette_index = 0;
         cx.notify();
     }
 
@@ -1129,6 +1163,303 @@ impl AppState {
     pub fn set_filter_palette_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.filter_palette_open = open;
         cx.notify();
+    }
+
+    pub fn filter_palette_index(&self) -> usize {
+        self.filter_palette_index
+    }
+
+    pub fn filter_palette_config(&self) -> Option<FilterPaletteConfig> {
+        match self.route {
+            Route::Search => {
+                let current_value = match self.route_params.search_subject_type {
+                    Some(0) | None => String::new(),
+                    Some(v) => v.to_string(),
+                };
+                Some(FilterPaletteConfig {
+                    kind: FilterPaletteKind::Search,
+                    title: "条目类型",
+                    current_value,
+                    options: vec![
+                        FilterPaletteOption { value: String::new(), label: "全部" },
+                        FilterPaletteOption { value: "2".into(), label: "动画" },
+                        FilterPaletteOption { value: "1".into(), label: "书籍" },
+                        FilterPaletteOption { value: "3".into(), label: "音乐" },
+                        FilterPaletteOption { value: "4".into(), label: "游戏" },
+                        FilterPaletteOption { value: "6".into(), label: "三次元" },
+                    ],
+                })
+            }
+            Route::Collections => {
+                let current_value = self
+                    .route_params
+                    .collection_type
+                    .unwrap_or(CollectionType::Doing)
+                    .as_u8()
+                    .to_string();
+                Some(FilterPaletteConfig {
+                    kind: FilterPaletteKind::Collections,
+                    title: "收藏状态",
+                    current_value,
+                    options: vec![
+                        FilterPaletteOption { value: "3".into(), label: "在看" },
+                        FilterPaletteOption { value: "1".into(), label: "想看" },
+                        FilterPaletteOption { value: "2".into(), label: "看过" },
+                        FilterPaletteOption { value: "4".into(), label: "搁置" },
+                        FilterPaletteOption { value: "5".into(), label: "抛弃" },
+                    ],
+                })
+            }
+            Route::Calendar => {
+                let current_value = self
+                    .route_params
+                    .calendar_weekday
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                Some(FilterPaletteConfig {
+                    kind: FilterPaletteKind::Calendar,
+                    title: "星期筛选",
+                    current_value,
+                    options: vec![
+                        FilterPaletteOption { value: String::new(), label: "全部" },
+                        FilterPaletteOption { value: "1".into(), label: "周一" },
+                        FilterPaletteOption { value: "2".into(), label: "周二" },
+                        FilterPaletteOption { value: "3".into(), label: "周三" },
+                        FilterPaletteOption { value: "4".into(), label: "周四" },
+                        FilterPaletteOption { value: "5".into(), label: "周五" },
+                        FilterPaletteOption { value: "6".into(), label: "周六" },
+                        FilterPaletteOption { value: "7".into(), label: "周日" },
+                    ],
+                })
+            }
+            Route::NextSeason => Some(FilterPaletteConfig {
+                kind: FilterPaletteKind::NextSeason,
+                title: "星期筛选",
+                current_value: self.route_params.next_season_weekday.clone(),
+                options: vec![
+                    FilterPaletteOption { value: String::new(), label: "全部" },
+                    FilterPaletteOption { value: "0".into(), label: "周日" },
+                    FilterPaletteOption { value: "1".into(), label: "周一" },
+                    FilterPaletteOption { value: "2".into(), label: "周二" },
+                    FilterPaletteOption { value: "3".into(), label: "周三" },
+                    FilterPaletteOption { value: "4".into(), label: "周四" },
+                    FilterPaletteOption { value: "5".into(), label: "周五" },
+                    FilterPaletteOption { value: "6".into(), label: "周六" },
+                    FilterPaletteOption { value: "tba".into(), label: "未定" },
+                    FilterPaletteOption { value: "nontv".into(), label: "非TV" },
+                ],
+            }),
+            Route::Login | Route::SubjectDetail(_) | Route::Settings => None,
+        }
+    }
+
+    pub fn open_filter_palette(&mut self, cx: &mut Context<Self>) {
+        if let Some(cfg) = self.filter_palette_config() {
+            let idx = cfg
+                .options
+                .iter()
+                .position(|o| o.value == cfg.current_value)
+                .unwrap_or(0);
+            self.filter_palette_index = idx;
+            self.filter_palette_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_filter_palette(&mut self, cx: &mut Context<Self>) {
+        if self.filter_palette_open {
+            self.filter_palette_open = false;
+            cx.notify();
+        } else {
+            self.open_filter_palette(cx);
+        }
+    }
+
+    pub fn move_filter_palette(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(cfg) = self.filter_palette_config() else {
+            return;
+        };
+        if cfg.options.is_empty() {
+            return;
+        }
+        let max_idx = cfg.options.len() - 1;
+        let next = (self.filter_palette_index as isize + delta).clamp(0, max_idx as isize) as usize;
+        if next != self.filter_palette_index {
+            self.filter_palette_index = next;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_filter_palette(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(cfg) = self.filter_palette_config() else {
+            self.filter_palette_open = false;
+            cx.notify();
+            return;
+        };
+        let target_idx = index.unwrap_or(self.filter_palette_index);
+        if let Some(opt) = cfg.options.get(target_idx) {
+            match cfg.kind {
+                FilterPaletteKind::Search => {
+                    self.route_params.search_subject_type = if opt.value.is_empty() {
+                        None
+                    } else {
+                        opt.value.parse::<u32>().ok()
+                    };
+                }
+                FilterPaletteKind::Collections => {
+                    self.route_params.collection_type = opt
+                        .value
+                        .parse::<u8>()
+                        .ok()
+                        .and_then(CollectionType::from_u8);
+                    self.route_params.collections_filter.clear();
+                }
+                FilterPaletteKind::Calendar => {
+                    self.route_params.calendar_weekday = if opt.value.is_empty() {
+                        None
+                    } else {
+                        opt.value.parse::<u8>().ok()
+                    };
+                    self.route_params.calendar_filter.clear();
+                }
+                FilterPaletteKind::NextSeason => {
+                    self.route_params.next_season_weekday = opt.value.clone();
+                    self.route_params.next_season_filter.clear();
+                }
+            }
+        }
+        self.filter_palette_open = false;
+        cx.notify();
+    }
+
+    pub fn current_route_filter_text(&self) -> &str {
+        match self.route {
+            Route::Collections => &self.route_params.collections_filter,
+            Route::Calendar => &self.route_params.calendar_filter,
+            Route::NextSeason => &self.route_params.next_season_filter,
+            Route::Search => &self.route_params.search_query,
+            Route::Login | Route::SubjectDetail(_) | Route::Settings => "",
+        }
+    }
+
+    pub fn set_route_filter_text(&mut self, text: String, cx: &mut Context<Self>) {
+        match self.route {
+            Route::Collections => {
+                if self.route_params.collections_filter != text {
+                    self.route_params.collections_filter = text;
+                    cx.notify();
+                }
+            }
+            Route::Calendar => {
+                if self.route_params.calendar_filter != text {
+                    self.route_params.calendar_filter = text;
+                    cx.notify();
+                }
+            }
+            Route::NextSeason => {
+                if self.route_params.next_season_filter != text {
+                    self.route_params.next_season_filter = text;
+                    cx.notify();
+                }
+            }
+            Route::Search => {
+                if text.trim().is_empty() && !self.route_params.search_query.is_empty() {
+                    self.route_params.search_query.clear();
+                    cx.notify();
+                }
+            }
+            Route::Login | Route::SubjectDetail(_) | Route::Settings => {}
+        }
+    }
+
+    pub fn submit_search_query(&mut self, query: String, cx: &mut Context<Self>) -> bool {
+        if self.route != Route::Search {
+            return false;
+        }
+        let trimmed = query.trim().to_string();
+        if !trimmed.is_empty() && trimmed != self.route_params.search_query {
+            self.route_params.search_query = trimmed;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_settings_check_update(&mut self, check: bool, cx: &mut Context<Self>) {
+        self.route_params.settings_check_update = check;
+        cx.notify();
+    }
+
+    pub fn register_airing_offset_focus(&mut self, handle: FocusHandle) {
+        if !self.airing_offset_focus_handles.contains(&handle) {
+            self.airing_offset_focus_handles.push(handle);
+        }
+    }
+
+    pub fn is_in_airing_offset_control(&self, window: &Window, cx: &App) -> bool {
+        self.airing_offset_focus_handles
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+    }
+
+    pub fn register_select_focus(&mut self, handle: FocusHandle) {
+        if !self.select_focus_handles.contains(&handle) {
+            self.select_focus_handles.push(handle);
+        }
+    }
+
+    pub fn is_select_focused(&self, window: &Window, cx: &App) -> bool {
+        self.select_focus_handles
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+    }
+
+    pub fn begin_fetch(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        self.fetching_count += 1;
+        self.active_fetch_labels.push(label);
+        cx.notify();
+    }
+
+    pub fn end_fetch(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        self.fetching_count = self.fetching_count.saturating_sub(1);
+        if let Some(pos) = self.active_fetch_labels.iter().position(|&l| l == label) {
+            self.active_fetch_labels.remove(pos);
+        }
+        cx.notify();
+    }
+
+    pub fn fetching_summary(&self) -> Option<String> {
+        let mut labels: Vec<&'static str> = Vec::new();
+        for &label in &self.active_fetch_labels {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        if self.auto_refresh_gate.in_flight() && !labels.contains(&"收藏") {
+            labels.push("收藏");
+        }
+        if self
+            .stale_refresh
+            .has_cache_refresh_in_flight(&[CALENDAR_CACHE_KEY])
+            && !labels.contains(&"日历")
+        {
+            labels.push("日历");
+        }
+        if labels.is_empty() {
+            if self.fetching_count > 0 {
+                return Some("加载中…".to_string());
+            }
+            return None;
+        }
+        Some(format!("加载{}…", labels.join("、")))
+    }
+
+    pub fn set_dragging(&self, dragging: bool) {
+        self.visibility_state.set_dragging(dragging);
+    }
+
+    pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.toggle_pinned(cx);
     }
 
     pub fn is_proxy_modal_open(&self) -> bool {
