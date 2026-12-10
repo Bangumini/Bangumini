@@ -1,8 +1,382 @@
 //! Bangumini GPUI-Kit 界面层（禁止 `use gpui_kit::*;`，避免遮蔽 `#[test]`）。
 
-use gpui_kit::App;
+pub mod app_state;
+pub mod components;
+pub mod image_cache;
+pub mod keymap;
+pub mod pages;
+pub mod theme;
 
-/// 初始化 `bangumini-ui`（占位入口，Wave 4 实现主题、快捷键引擎、组件与页面）。
+use std::rc::Rc;
+
+use async_channel::{Receiver, Sender};
+use bangumini_platform::win32_window::WindowVisibilityState;
+use gpui_kit::component::label::Label;
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement,
+    InteractiveElement, KeyDownEvent, ParentElement, Render, Styled, Window, div,
+};
+
+use crate::app_state::{AppSignalBridge, AppState, Route, ShellAction};
+use crate::components::{
+    AiringOffsetSyncBootstrap, LayoutView, ProxyModal, SyncQueueDock, UpdatePrompt,
+    WindowPinToggle, corner_stack,
+};
+use crate::keymap::{
+    GpuiShortcutBinding, KeyPhase, PRIORITY_BOOTSTRAP_BARRIER, PRIORITY_LAYOUT,
+    PRIORITY_SYNC_QUEUE_DOCK, ShortcutContext, ShortcutOptions, ShortcutRegistrationHandle,
+    ShortcutSpec,
+};
+use crate::pages::{
+    CalendarPage, CollectionsPage, LoginPage, NextSeasonPage, SearchPage, SettingsPage,
+    SubjectDetailPage,
+};
+use crate::theme::{RaycastTokens, init_theme};
+
+/// 初始化 `bangumini-ui`（注册 `gpui-kit` 组件基础设施并载入 Raycast 暗色主题）。
 pub fn init_ui(cx: &mut App) {
     gpui_kit::init(cx);
+    init_theme(cx);
+}
+
+/// 根视图：统筹全局服务状态、路由切换、全局键盘分发与浮层容器。
+pub struct BanguminiRootView {
+    app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    layout: Entity<LayoutView>,
+    bootstrap: Entity<AiringOffsetSyncBootstrap>,
+    pin_toggle: Entity<WindowPinToggle>,
+    sync_queue_dock: Entity<SyncQueueDock>,
+    update_prompt: Entity<UpdatePrompt>,
+    proxy_modal: Entity<ProxyModal>,
+    login_page: Entity<LoginPage>,
+    collections_page: Entity<CollectionsPage>,
+    calendar_page: Entity<CalendarPage>,
+    next_season_page: Entity<NextSeasonPage>,
+    search_page: Entity<SearchPage>,
+    subject_detail_page: Entity<SubjectDetailPage>,
+    settings_page: Entity<SettingsPage>,
+    barrier_capture_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+    barrier_bubble_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+    dock_esc_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+    layout_shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+}
+
+impl BanguminiRootView {
+    pub fn new(
+        visibility_state: std::sync::Arc<WindowVisibilityState>,
+        shell_tx: Sender<ShellAction>,
+        bridge_rx: Option<Receiver<AppSignalBridge>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app_state = cx.new(|cx| AppState::initialize(visibility_state, shell_tx, cx));
+
+        if let Some(rx) = bridge_rx {
+            let state_weak = app_state.downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Ok(sig) = rx.recv().await {
+                    let ok = state_weak
+                        .update(cx, |state, _cx| {
+                            state.forward_platform_signal(sig);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let keymap = app_state.read(cx).keymap().clone();
+        let barrier_capture_handle = ShortcutRegistrationHandle::new(keymap.clone());
+        let barrier_bubble_handle = ShortcutRegistrationHandle::new(keymap.clone());
+        let dock_esc_handle = ShortcutRegistrationHandle::new(keymap.clone());
+        let layout_shortcut_handle = ShortcutRegistrationHandle::new(keymap);
+
+        let layout = cx.new(|cx| LayoutView::new(app_state.clone(), cx));
+        let bootstrap = cx.new(|cx| AiringOffsetSyncBootstrap::new(app_state.clone(), cx));
+        let pin_toggle = cx.new(|cx| WindowPinToggle::new(app_state.clone(), cx));
+        let sync_queue_dock = cx.new(|cx| SyncQueueDock::new(app_state.clone(), cx));
+        let update_prompt = cx.new(|cx| UpdatePrompt::new(app_state.clone(), cx));
+        let proxy_modal = cx.new(|cx| ProxyModal::new(app_state.clone(), cx));
+
+        let login_page = cx.new(|cx| LoginPage::new(app_state.clone(), cx));
+        let collections_page = cx.new(|cx| CollectionsPage::new(app_state.clone(), cx));
+        let calendar_page = cx.new(|cx| CalendarPage::new(app_state.clone(), cx));
+        let next_season_page = cx.new(|cx| NextSeasonPage::new(app_state.clone(), cx));
+        let search_page = cx.new(|cx| SearchPage::new(app_state.clone(), cx));
+        let subject_detail_page = cx.new(|cx| SubjectDetailPage::new(app_state.clone(), cx));
+        let settings_page = cx.new(|cx| SettingsPage::new(app_state.clone(), cx));
+
+        let mut root = Self {
+            app_state,
+            focus_handle,
+            layout,
+            bootstrap,
+            pin_toggle,
+            sync_queue_dock,
+            update_prompt,
+            proxy_modal,
+            login_page,
+            collections_page,
+            calendar_page,
+            next_season_page,
+            search_page,
+            subject_detail_page,
+            settings_page,
+            barrier_capture_handle,
+            barrier_bubble_handle,
+            dock_esc_handle,
+            layout_shortcut_handle,
+        };
+        root.sync_shell_shortcuts(cx);
+        root
+    }
+
+    pub fn app_state(&self) -> &Entity<AppState> {
+        &self.app_state
+    }
+
+    /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列 `Esc`、`20` 全局导航/隐藏/折叠）。
+    fn sync_shell_shortcuts(&mut self, cx: &App) {
+        let state_ref = self.app_state.read(cx);
+        let blocked = state_ref.is_bootstrap_blocked();
+        let dock_expanded = state_ref.is_sync_queue_expanded();
+        let in_main_layout = state_ref.is_authenticated()
+            && !matches!(state_ref.route(), Route::Login | Route::SubjectDetail(_));
+
+        // 1. Priority 1000: AiringOffsetSyncBootstrap 遮罩屏障（Capture + Bubble）
+        let barrier_bindings = vec![GpuiShortcutBinding::new(
+            ShortcutSpec::any()
+                .prevent_default(false)
+                .stop_propagation(true),
+            Rc::new(|_, _, _| {}),
+        )];
+        self.barrier_capture_handle.sync(
+            barrier_bindings.clone(),
+            ShortcutOptions {
+                enabled: blocked,
+                phase: KeyPhase::Capture,
+                priority: PRIORITY_BOOTSTRAP_BARRIER,
+            },
+        );
+        self.barrier_bubble_handle.sync(
+            barrier_bindings,
+            ShortcutOptions {
+                enabled: blocked,
+                phase: KeyPhase::Bubble,
+                priority: PRIORITY_BOOTSTRAP_BARRIER,
+            },
+        );
+
+        // 2. Priority 30: SyncQueueDock 展开态 Esc 收起面板
+        let state_for_dock = self.app_state.clone();
+        self.dock_esc_handle.sync(
+            vec![GpuiShortcutBinding::new(
+                ShortcutSpec::key("Escape").stop_propagation(true),
+                Rc::new(move |_, _, cx| {
+                    state_for_dock.update(cx, |s, cx| s.set_sync_queue_expanded(false, cx));
+                }),
+            )],
+            ShortcutOptions {
+                enabled: dock_expanded,
+                phase: KeyPhase::Bubble,
+                priority: PRIORITY_SYNC_QUEUE_DOCK,
+            },
+        );
+
+        // 3. Priority 20: Layout 全局 Esc / Tab / Ctrl+1..5 / Ctrl+ArrowUp/Down
+        let state_for_esc = self.app_state.clone();
+        let state_for_tab = self.app_state.clone();
+        let state_for_cycle = self.app_state.clone();
+        let state_for_num = self.app_state.clone();
+        self.layout_shortcut_handle.sync(
+            vec![
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::key("Escape").with_mod(false).with_alt(false),
+                    Rc::new(move |ctx, _, cx| {
+                        if ctx.is_text_input && ctx.text_input_has_value {
+                            return;
+                        }
+                        state_for_esc.update(cx, |s, cx| {
+                            if s.is_filter_palette_open() {
+                                s.set_filter_palette_open(false, cx);
+                            } else {
+                                s.hide_window();
+                            }
+                        });
+                    }),
+                ),
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::key("Tab").with_mod(false).with_alt(false),
+                    Rc::new(move |_, _, cx| {
+                        state_for_tab.update(cx, |s, cx| s.toggle_sidebar(cx));
+                    }),
+                ),
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::keys(["ArrowUp", "ArrowDown"]).with_mod(true),
+                    Rc::new(move |ctx, _, cx| {
+                        let dir: isize = if ctx.key == "ArrowDown" { 1 } else { -1 };
+                        state_for_cycle.update(cx, |s, cx| {
+                            let cur = s.route().tab_index().unwrap_or(0) as isize;
+                            let len = Route::TABS.len() as isize;
+                            let next = (cur + dir).rem_euclid(len) as usize;
+                            s.navigate_tab(Route::TABS[next].clone(), cx);
+                        });
+                    }),
+                ),
+                GpuiShortcutBinding::new(
+                    ShortcutSpec::keys(["1", "2", "3", "4", "5"]).with_mod(true),
+                    Rc::new(move |ctx, _, cx| {
+                        let target = match ctx.key.as_str() {
+                            "1" => Some(Route::Collections),
+                            "2" => Some(Route::Calendar),
+                            "5" => Some(Route::NextSeason),
+                            "3" => Some(Route::Search),
+                            "4" => Some(Route::Settings),
+                            _ => None,
+                        };
+                        if let Some(route) = target {
+                            state_for_num.update(cx, |s, cx| s.navigate_tab(route, cx));
+                        }
+                    }),
+                ),
+            ],
+            ShortcutOptions {
+                enabled: in_main_layout,
+                phase: KeyPhase::Bubble,
+                priority: PRIORITY_LAYOUT,
+            },
+        );
+    }
+
+    fn dispatch_key_phase(
+        &self,
+        event: &KeyDownEvent,
+        phase: KeyPhase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ctx = ShortcutContext::from_gpui_event(event, false, false, false, false);
+        let keymap = self.app_state.read(cx).keymap().clone();
+        let outcome = keymap.borrow().dispatch_gpui_event(&ctx, phase, window, cx);
+        if outcome.handled && (outcome.stop_propagation || outcome.stop_immediate_propagation) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn build_corner_stack(&self, cx: &App) -> Option<AnyElement> {
+        let state = self.app_state.read(cx);
+        let mut items: Vec<AnyElement> = Vec::new();
+        if state.visible_update().is_some() {
+            items.push(self.update_prompt.clone().into_any_element());
+        }
+        if !state.queue_snapshot().is_empty() {
+            items.push(self.sync_queue_dock.clone().into_any_element());
+        }
+        if items.is_empty() {
+            None
+        } else {
+            Some(corner_stack(items).into_any_element())
+        }
+    }
+}
+
+impl Focusable for BanguminiRootView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for BanguminiRootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_shell_shortcuts(cx);
+
+        let (auth_loading, authenticated, route) = {
+            let state = self.app_state.read(cx);
+            (
+                state.auth_loading(),
+                state.is_authenticated(),
+                state.route().clone(),
+            )
+        };
+
+        let content: AnyElement = if auth_loading {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new("加载中…")
+                        .text_sm()
+                        .text_color(RaycastTokens::fg_tertiary()),
+                )
+                .into_any_element()
+        } else {
+            let corner_overlay = self.build_corner_stack(cx);
+            let inner: AnyElement = if !authenticated || route == Route::Login {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(self.login_page.clone())
+                    .child(self.proxy_modal.clone())
+                    .into_any_element()
+            } else if let Route::SubjectDetail(_) = route {
+                let mut detail_shell = div()
+                    .relative()
+                    .size_full()
+                    .child(self.subject_detail_page.clone());
+                if let Some(overlay) = corner_overlay {
+                    detail_shell = detail_shell.child(overlay);
+                }
+                detail_shell.into_any_element()
+            } else {
+                let active_page: AnyElement = match route {
+                    Route::Collections => self.collections_page.clone().into_any_element(),
+                    Route::Calendar => self.calendar_page.clone().into_any_element(),
+                    Route::NextSeason => self.next_season_page.clone().into_any_element(),
+                    Route::Search => self.search_page.clone().into_any_element(),
+                    Route::Settings => self.settings_page.clone().into_any_element(),
+                    Route::Login | Route::SubjectDetail(_) => unreachable!(),
+                };
+                self.layout.read(cx).render_with_content(
+                    active_page,
+                    corner_overlay,
+                    window,
+                    cx,
+                )
+            };
+
+            let wrapped = self.bootstrap.read(cx).wrap(inner, window, cx);
+            div()
+                .relative()
+                .size_full()
+                .child(wrapped)
+                .child(self.pin_toggle.clone())
+                .into_any_element()
+        };
+
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(RaycastTokens::surface_acrylic())
+            .border_1()
+            .border_color(RaycastTokens::line())
+            .text_color(RaycastTokens::fg())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.dispatch_key_phase(event, KeyPhase::Capture, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.dispatch_key_phase(event, KeyPhase::Bubble, window, cx);
+            }))
+            .child(content)
+    }
 }

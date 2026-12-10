@@ -2,9 +2,445 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui_kit::QuitMode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
+
+use async_channel::Sender;
+use bangumini_platform::autostart;
+use bangumini_platform::hotkey::{
+    DEFAULT_SHORTCUT, HotkeyEvent, HotkeyManager, is_shortcut_enabled,
+    set_fullscreen_suppress_enabled,
+};
+use bangumini_platform::hotkey_recorder;
+use bangumini_platform::tray::{TrayController, TrayEvent};
+use bangumini_platform::win32_window::{
+    FocusLossAction, WindowVisibilityState, apply_toolwindow_style, hide_window,
+    hwnd_as_isize, hwnd_from_handle, hwnd_from_isize, install_alt_space_blocker,
+    is_window_visible, set_always_on_top, show_window, toggle_window,
+};
+use bangumini_ui::app_state::{AppSignalBridge, ShellAction};
+use bangumini_ui::theme::{WINDOW_HEIGHT, WINDOW_WIDTH};
+use bangumini_ui::{BanguminiRootView, init_ui};
+use gpui_kit::{
+    AppContext, Global, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, size,
+};
+
+struct ShellGlobals {
+    tray: Option<TrayController>,
+    hotkey: HotkeyManager,
+}
+
+impl Global for ShellGlobals {}
+
+fn shutdown_tray(cx: &mut gpui_kit::App) {
+    if cx.has_global::<ShellGlobals>()
+        && let Some(mut tray) = cx.global_mut::<ShellGlobals>().tray.take()
+    {
+        tray.shutdown();
+    }
+}
+
+fn sync_tray_and_visibility_toggle(
+    hwnd_raw: isize,
+    vis: &WindowVisibilityState,
+    win_handle: &gpui_kit::AnyWindowHandle,
+    bridge_tx: &Sender<AppSignalBridge>,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let hwnd = hwnd_from_isize(hwnd_raw);
+        match toggle_window(hwnd, vis) {
+            Ok(true) => {
+                let _ = win_handle.update(cx, |_, window, _cx| {
+                    window.activate_window();
+                });
+                let _ = bridge_tx.try_send(AppSignalBridge::WindowVisibilityChanged(true));
+            }
+            Ok(false) => {
+                let _ = bridge_tx.try_send(AppSignalBridge::WindowVisibilityChanged(false));
+            }
+            Err(_) => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (vis, win_handle, bridge_tx, cx);
+    }
+}
+
+#[cfg(windows)]
+fn smoke_window_metrics(hwnd_raw: isize) -> (bool, bool, i32, i32, bool) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, IsWindowVisible, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+
+    let hwnd = hwnd_from_isize(hwnd_raw);
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let has_toolwindow = (ex_style & (WS_EX_TOOLWINDOW.0 as isize)) != 0;
+        let has_appwindow = (ex_style & (WS_EX_APPWINDOW.0 as isize)) != 0;
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let visible = IsWindowVisible(hwnd).as_bool();
+        (
+            has_toolwindow,
+            has_appwindow,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            visible,
+        )
+    }
+}
 
 fn main() {
-    let _app = gpui_kit::application().with_quit_mode(QuitMode::Explicit);
-    let _ = std::any::type_name::<fn(&mut gpui_kit::App)>() == std::any::type_name_of_val(&(bangumini_ui::init_ui as fn(&mut gpui_kit::App)));
+    let smoke_exit = std::env::args().any(|a| a == "--smoke-exit");
+    let launched_autostart = autostart::is_launched_with_autostart();
+
+    if !smoke_exit {
+        let _ = autostart::refresh_if_enabled();
+    }
+
+    gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            init_ui(cx);
+
+            let visibility_state = Arc::new(WindowVisibilityState::new());
+            let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
+            let (hotkey_tx, hotkey_rx) = async_channel::unbounded::<HotkeyEvent>();
+            let (shell_tx, shell_rx) = async_channel::unbounded::<ShellAction>();
+            let (bridge_tx, bridge_rx) = async_channel::unbounded::<AppSignalBridge>();
+            let (recorder_tx, recorder_rx) = async_channel::unbounded();
+
+            let tray = TrayController::new(tray_tx).ok();
+            let hotkey = HotkeyManager::with_sender(hotkey_tx)
+                .expect("failed to initialize global hotkey manager");
+            if !smoke_exit {
+                let _ = hotkey.register(DEFAULT_SHORTCUT);
+            }
+
+            cx.set_global(ShellGlobals { tray, hotkey });
+
+            // 在消息循环退出前显式释放 TrayIcon，避免 stderr 报 Error removing system tray icon
+            cx.on_app_quit(|cx| {
+                shutdown_tray(cx);
+                async {}
+            })
+            .detach();
+
+            let show_on_launch = !launched_autostart || smoke_exit;
+            let bounds = WindowBounds::centered(None, size(WINDOW_WIDTH, WINDOW_HEIGHT), cx);
+            let options = WindowOptions {
+                window_bounds: Some(bounds),
+                titlebar: None,
+                focus: show_on_launch,
+                show: show_on_launch,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Blurred,
+                ..Default::default()
+            };
+
+            let hwnd_cell = Arc::new(AtomicIsize::new(0));
+            let hwnd_for_open = hwnd_cell.clone();
+            let vis_for_open = visibility_state.clone();
+            let bridge_for_open = bridge_tx.clone();
+            let shell_for_open = shell_tx.clone();
+
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                #[cfg(windows)]
+                if let Ok(hwnd) = hwnd_from_handle(window) {
+                    let raw = hwnd_as_isize(hwnd);
+                    hwnd_for_open.store(raw, Ordering::SeqCst);
+                    vis_for_open.attach_hwnd(hwnd);
+                    let _ = apply_toolwindow_style(hwnd);
+                    let _ = install_alt_space_blocker(hwnd);
+
+                    let vis_deferred = vis_for_open.clone();
+                    let bridge_deferred = bridge_for_open.clone();
+                    vis_for_open.set_deferred_hide_callback(move || {
+                        let h = hwnd_from_isize(raw);
+                        if is_window_visible(h) {
+                            hide_window(h, &vis_deferred);
+                            let _ =
+                                bridge_deferred.try_send(AppSignalBridge::WindowVisibilityChanged(false));
+                        }
+                    });
+
+                    if show_on_launch {
+                        let _ = show_window(hwnd, &vis_for_open);
+                        window.activate_window();
+                    }
+                }
+
+                let view = cx.new(|cx| {
+                    BanguminiRootView::new(
+                        vis_for_open.clone(),
+                        shell_for_open,
+                        Some(bridge_rx),
+                        window,
+                        cx,
+                    )
+                });
+
+                // 失焦自动隐藏（遵守 400ms show_guard、置顶与 Toast FocusHold）
+                let vis_blur = vis_for_open.clone();
+                let bridge_blur = bridge_for_open.clone();
+                let hwnd_blur = hwnd_for_open.clone();
+                let _ = view.update(cx, |_, cx| {
+                    cx.observe_window_activation(window, move |_, window, _cx| {
+                        if window.is_window_active() {
+                            let _ = bridge_blur
+                                .try_send(AppSignalBridge::WindowVisibilityChanged(true));
+                        } else if matches!(vis_blur.on_focus_lost(), FocusLossAction::HideNow) {
+                            #[cfg(windows)]
+                            {
+                                let raw = hwnd_blur.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    hide_window(hwnd_from_isize(raw), &vis_blur);
+                                }
+                            }
+                            let _ = bridge_blur
+                                .try_send(AppSignalBridge::WindowVisibilityChanged(false));
+                        }
+                    })
+                    .detach();
+                });
+
+                // 阻止关闭按钮 / Alt+F4 退出进程，改为隐藏主窗口
+                let vis_close = vis_for_open.clone();
+                let bridge_close = bridge_for_open.clone();
+                let hwnd_close = hwnd_for_open.clone();
+                window.on_window_should_close(cx, move |_window, _cx| {
+                    #[cfg(windows)]
+                    {
+                        let raw = hwnd_close.load(Ordering::SeqCst);
+                        if raw != 0 {
+                            hide_window(hwnd_from_isize(raw), &vis_close);
+                        }
+                    }
+                    let _ = bridge_close.try_send(AppSignalBridge::WindowVisibilityChanged(false));
+                    false
+                });
+
+                view
+            });
+
+            cx.spawn(async move |cx| {
+                let Ok((win_handle, _view)) = open_task.await else {
+                    eprintln!("[bangumini-app] failed to open main window");
+                    let _ = cx.update(|cx| {
+                        shutdown_tray(cx);
+                        cx.quit();
+                    });
+                    return;
+                };
+
+                if smoke_exit {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    #[cfg(windows)]
+                    {
+                        let raw = hwnd_cell.load(Ordering::SeqCst);
+                        let (toolwindow, appwindow, w, h, visible) = smoke_window_metrics(raw);
+                        println!(
+                            "[bangumini-smoke] hwnd=0x{raw:x} toolwindow={toolwindow} appwindow={appwindow} client={w}x{h} visible={visible}"
+                        );
+                        if !toolwindow {
+                            eprintln!("[bangumini-smoke] expected WS_EX_TOOLWINDOW=true");
+                            std::process::exit(1);
+                        }
+                    }
+                    let _ = cx.update(|cx| {
+                        shutdown_tray(cx);
+                        cx.quit();
+                    });
+                    return;
+                }
+
+                // 托盘事件循环
+                let tray_win = win_handle;
+                let tray_hwnd = hwnd_cell.clone();
+                let tray_vis = visibility_state.clone();
+                let tray_bridge = bridge_tx.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(event) = tray_rx.recv().await {
+                        match event {
+                            TrayEvent::ToggleWindow => {
+                                sync_tray_and_visibility_toggle(
+                                    tray_hwnd.load(Ordering::SeqCst),
+                                    &tray_vis,
+                                    &tray_win,
+                                    &tray_bridge,
+                                    cx,
+                                );
+                            }
+                            TrayEvent::ToggleGlobalShortcut => {
+                                let _ = cx.update(|cx| {
+                                    if cx.has_global::<ShellGlobals>() {
+                                        let globals = cx.global_mut::<ShellGlobals>();
+                                        let next = !is_shortcut_enabled();
+                                        if globals.hotkey.set_enabled(next).is_ok()
+                                            && let Some(tray) = globals.tray.as_ref()
+                                        {
+                                            tray.set_shortcut_checked(next);
+                                        }
+                                    }
+                                });
+                            }
+                            TrayEvent::Quit => {
+                                let _ = cx.update(|cx| {
+                                    shutdown_tray(cx);
+                                    cx.quit();
+                                });
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+
+                // 全局快捷键事件循环
+                let hk_win = win_handle;
+                let hk_hwnd = hwnd_cell.clone();
+                let hk_vis = visibility_state.clone();
+                let hk_bridge = bridge_tx.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(event) = hotkey_rx.recv().await {
+                        match event {
+                            HotkeyEvent::Triggered => {
+                                sync_tray_and_visibility_toggle(
+                                    hk_hwnd.load(Ordering::SeqCst),
+                                    &hk_vis,
+                                    &hk_win,
+                                    &hk_bridge,
+                                    cx,
+                                );
+                            }
+                            HotkeyEvent::EnabledChanged(enabled) => {
+                                let _ = cx.update(|cx| {
+                                    if cx.has_global::<ShellGlobals>()
+                                        && let Some(tray) = cx.global_mut::<ShellGlobals>().tray.as_ref()
+                                    {
+                                        tray.set_shortcut_checked(enabled);
+                                    }
+                                });
+                                let _ = hk_bridge
+                                    .try_send(AppSignalBridge::HotkeyEnabledChanged(enabled));
+                            }
+                        }
+                    }
+                })
+                .detach();
+
+                // 录制器事件转发
+                let rec_bridge = bridge_tx.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(ev) = recorder_rx.recv().await {
+                        let _ = cx.update(|cx| {
+                            if cx.has_global::<ShellGlobals>() {
+                                cx.global_mut::<ShellGlobals>()
+                                    .hotkey
+                                    .restore_after_recording();
+                            }
+                        });
+                        let _ = rec_bridge.try_send(AppSignalBridge::HotkeyRecorded(ev));
+                    }
+                })
+                .detach();
+
+                // UI -> 平台壳层命令循环
+                while let Ok(action) = shell_rx.recv().await {
+                    match action {
+                        ShellAction::HideWindow => {
+                            #[cfg(windows)]
+                            {
+                                let raw = hwnd_cell.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    hide_window(hwnd_from_isize(raw), &visibility_state);
+                                }
+                            }
+                            let _ = bridge_tx
+                                .try_send(AppSignalBridge::WindowVisibilityChanged(false));
+                        }
+                        ShellAction::ShowWindow => {
+                            #[cfg(windows)]
+                            {
+                                let raw = hwnd_cell.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    let _ = show_window(hwnd_from_isize(raw), &visibility_state);
+                                    let _ = win_handle.update(cx, |_, window, _cx| {
+                                        window.activate_window();
+                                    });
+                                }
+                            }
+                            let _ = bridge_tx
+                                .try_send(AppSignalBridge::WindowVisibilityChanged(true));
+                        }
+                        ShellAction::SetPinned(pinned) => {
+                            #[cfg(windows)]
+                            {
+                                let raw = hwnd_cell.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    let _ = set_always_on_top(hwnd_from_isize(raw), pinned);
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = pinned;
+                        }
+                        ShellAction::RegisterGlobalShortcut(acc) => {
+                            let _ = cx.update(|cx| {
+                                if cx.has_global::<ShellGlobals>() {
+                                    let _ = cx.global_mut::<ShellGlobals>().hotkey.register(&acc);
+                                }
+                            });
+                        }
+                        ShellAction::SetFullscreenSuppress(enabled) => {
+                            set_fullscreen_suppress_enabled(enabled);
+                        }
+                        ShellAction::StartHotkeyRecording => {
+                            let tx_rec = recorder_tx.clone();
+                            let _ = cx.update(|cx| {
+                                if cx.has_global::<ShellGlobals>() {
+                                    cx.global_mut::<ShellGlobals>()
+                                        .hotkey
+                                        .unregister_for_recording();
+                                }
+                            });
+                            let _ = hotkey_recorder::start_with_sender(tx_rec);
+                        }
+                        ShellAction::StopHotkeyRecording => {
+                            hotkey_recorder::stop();
+                            let _ = cx.update(|cx| {
+                                if cx.has_global::<ShellGlobals>() {
+                                    cx.global_mut::<ShellGlobals>()
+                                        .hotkey
+                                        .restore_after_recording();
+                                }
+                            });
+                        }
+                        ShellAction::Quit => {
+                            let _ = cx.update(|cx| {
+                                shutdown_tray(cx);
+                                cx.quit();
+                            });
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        });
 }

@@ -2525,7 +2525,7 @@ mod tests {
             new_revision: Arc::new(new_revision_uuid),
             now_ms: Arc::new(|| 100),
             debounce: Duration::from_millis(1),
-            retry_delays: vec![Duration::from_millis(200)],
+            retry_delays: vec![Duration::from_secs(2)],
             timeout: Duration::from_secs(5),
             runtime: Some(Handle::current()),
         });

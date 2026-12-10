@@ -758,8 +758,15 @@ dependencies = [
  "bangumini-core",
  "bangumini-platform",
  "bangumini-ui",
+ "chrono",
+ "global-hotkey",
  "gpui-kit",
+ "raw-window-handle",
+ "serde_json",
  "tokio",
+ "tray-icon",
+ "url",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -816,12 +823,14 @@ dependencies = [
  "async-channel",
  "bangumini-core",
  "bangumini-platform",
+ "chrono",
  "gpui-kit",
  "image",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

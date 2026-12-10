@@ -1,0 +1,1843 @@
+//! Bangumini GPUI 全局应用状态与核心服务协调器（`AppState`）。
+//!
+//! 负责统一装配与驱动 `bangumini-core` 与 `bangumini-platform`：
+//! - 启动自动执行只读 WebView2 `localStorage` 迁移；
+//! - `NativeConfig` 与 `ProxyHolder`；
+//! - `AuthSessionManager` + `OAuthServer` + `AuthDiagnosticsLogger`；
+//! - `CollectionTaskWorker` 离线队列与乐观状态投影；
+//! - `AutoRefreshLifecycle` + `AutoRefreshGate` + `collections-refresh` 增量同步；
+//! - `OffsetSyncManager` + `AiringOffsetAccountStore` + `OffsetSyncConfigStore`；
+//! - `UpdateClient`（30 分钟自动检查节流与跳过版本）；
+//! - `CoverImageCache`（异步下载、SQLite 持久化与 BGRA `RenderImage` 解码）；
+//! - `PlatformNotifier`（Win32 无焦点 Toast + 浏览器拉起 + 剪贴板）与路由导航栈。
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_channel::{Receiver, Sender};
+use bangumini_core::api::{
+    AniListClient, BangumiApiError, BangumiClient, DEFAULT_APP_VERSION, ProxyHolder,
+    SearchSubjectsParams, UserCollectionsParams,
+};
+use bangumini_core::auth::{AuthDiagnosticsLogger, AuthEvent, AuthSessionManager};
+use bangumini_core::cache::{
+    AutoRefreshGate, AutoRefreshLifecycle, CALENDAR_CACHE_KEY, CollectionsRefreshResult,
+    CollectionsRefreshToast, CollectionsRefreshTrigger, ForceWindow, SqliteCache,
+    StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms, diff_calendar,
+    diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
+};
+use bangumini_core::config::{
+    WebView2MigrationOutcome, load_native_config_or_default, migrate_from_webview2,
+    save_native_config,
+};
+use bangumini_core::domain::airing_offset::AiringOffsets;
+use bangumini_core::models::{
+    AiringCacheRecord, CalendarItem, CollectionType, CompleteProgressTaskPayload,
+    DEFAULT_SHORTCUT_ACCELERATOR, Episode, NativeConfig, OffsetSyncConfig, OffsetSyncPhase,
+    OffsetSyncStatus, PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload,
+    SetProgressTaskPayload, Subject, UserCollection,
+};
+use bangumini_core::offset_sync::{
+    AiringOffsetAccountStore, ConflictChoice, HttpOffsetSyncStorageFactory, OffsetSyncConfigStore,
+    OffsetSyncHttpGuard, OffsetSyncManager, OffsetSyncManagerOptions, OffsetSyncStorage,
+    OffsetSyncStorageFactory,
+};
+use bangumini_core::queue::{
+    CollectionTask, CollectionTaskApi, CollectionTaskEvent, CollectionTaskObserver,
+    CollectionTaskWorker, DefaultCollectionTaskExecutor, get_optimistic_collection_patch_for_subject,
+    merge_pending_collection_tasks,
+};
+use bangumini_core::traits::{
+    AppNotifier, AuthCredentials, AuthDiagnosticsSink, BoxFuture, CoreError, CoreResult,
+    CredentialStore, DiagnosticSource, SecretStorage, ToastRequest,
+};
+use bangumini_core::updater::{
+    AvailableUpdate, UpdateClient, filter_update_for_auto_check, record_check_success,
+    should_auto_check, skip_version,
+};
+use bangumini_platform::clipboard::write_clipboard_text;
+use bangumini_platform::distribution::{DistributionKind, detect_distribution_kind};
+use bangumini_platform::hotkey::set_fullscreen_suppress_enabled;
+use bangumini_platform::hotkey_recorder::HotkeyRecordEvent;
+use bangumini_platform::keyring_store::{
+    WindowsAuthCredentialStore, WindowsOffsetSyncSecretStorage,
+};
+use bangumini_platform::oauth_server::OAuthServer;
+use bangumini_platform::paths::AppPaths;
+use bangumini_platform::toast::PlatformNotifier;
+use bangumini_platform::win32_window::WindowVisibilityState;
+use gpui_kit::{Context, SharedString};
+use serde_json::json;
+
+use crate::image_cache::{CoverImageCache, delete_cached_files};
+use crate::keymap::GpuiKeymap;
+
+/// 应用路由（1:1 映射原 `react-router-dom` 路由）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Login,
+    Collections,
+    Calendar,
+    NextSeason,
+    Search,
+    SubjectDetail(i64),
+    Settings,
+}
+
+impl Route {
+    pub fn tab_index(&self) -> Option<usize> {
+        match self {
+            Self::Collections => Some(0),
+            Self::Calendar => Some(1),
+            Self::NextSeason => Some(2),
+            Self::Search => Some(3),
+            Self::Settings => Some(4),
+            Self::Login | Self::SubjectDetail(_) => None,
+        }
+    }
+
+    pub const TABS: [Route; 5] = [
+        Route::Collections,
+        Route::Calendar,
+        Route::NextSeason,
+        Route::Search,
+        Route::Settings,
+    ];
+}
+
+/// 路由携带的筛选/返回上下文参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteParams {
+    pub collection_type: Option<CollectionType>,
+    pub collections_filter: String,
+    pub calendar_weekday: Option<u8>,
+    pub calendar_filter: String,
+    pub next_season_weekday: String,
+    pub next_season_filter: String,
+    pub search_query: String,
+    pub search_subject_type: Option<u32>,
+    pub settings_check_update: bool,
+    pub return_page: Option<usize>,
+    pub return_focused_index: Option<usize>,
+    pub return_current_day: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteEntry {
+    pub route: Route,
+    pub params: RouteParams,
+}
+
+/// UI 通知应用壳层 (`bangumini-app`) 执行的平台命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellAction {
+    HideWindow,
+    ShowWindow,
+    SetPinned(bool),
+    RegisterGlobalShortcut(String),
+    SetFullscreenSuppress(bool),
+    StartHotkeyRecording,
+    StopHotkeyRecording,
+    Quit,
+}
+
+/// 后台事件流发往 GPUI `AppState` 的信号。
+#[derive(Debug, Clone)]
+enum AppSignal {
+    Notify,
+    AuthChanged { revision: u64 },
+    AuthInvalidated { revision: u64 },
+    QueueChanged,
+    TaskEvent(CollectionTaskEvent),
+    OffsetsChanged,
+    OffsetSyncStatusChanged,
+    AutoRefreshRequested,
+    HotkeyRecorded(HotkeyRecordEvent),
+    HotkeyToggleChanged(bool),
+    CheckUpdateOnFocus,
+    ShowWindowRequested,
+}
+
+struct BangumiTaskApi {
+    client: Arc<BangumiClient>,
+}
+
+impl CollectionTaskApi for BangumiTaskApi {
+    fn get_user_collection<'a>(
+        &'a self,
+        username: &'a str,
+        subject_id: u64,
+    ) -> BoxFuture<'a, CoreResult<Option<UserCollection>>> {
+        Box::pin(async move {
+            match self.client.get_user_collection(username, subject_id).await {
+                Ok(col) => Ok(Some(col)),
+                Err(BangumiApiError::Http { status: 404, .. }) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        })
+    }
+
+    fn post_user_collection(
+        &self,
+        subject_id: u64,
+        collection_type: CollectionType,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move {
+            let body = bangumini_core::api::PostUserCollectionRequest {
+                collection_type: Some(collection_type.as_u8()),
+                ..Default::default()
+            };
+            self.client
+                .post_user_collection(subject_id, &body)
+                .await
+                .map_err(CoreError::from)
+        })
+    }
+
+    fn get_episodes(&self, subject_id: u64) -> BoxFuture<'_, CoreResult<PagedResponse<Episode>>> {
+        Box::pin(async move {
+            self.client
+                .get_episodes(subject_id)
+                .await
+                .map_err(CoreError::from)
+        })
+    }
+
+    fn patch_subject_episodes(
+        &self,
+        subject_id: u64,
+        episode_ids: Vec<u64>,
+        episode_type: u8,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move {
+            let body = bangumini_core::api::PatchSubjectEpisodesRequest {
+                episode_id: episode_ids,
+                episode_type,
+            };
+            self.client
+                .patch_subject_episodes(subject_id, &body)
+                .await
+                .map_err(CoreError::from)
+        })
+    }
+}
+
+struct SignalTaskObserver {
+    tx: Sender<AppSignal>,
+    synced_collections: Arc<StdMutex<HashMap<u64, UserCollection>>>,
+}
+
+impl CollectionTaskObserver for SignalTaskObserver {
+    fn on_task_event(&self, event: CollectionTaskEvent) {
+        let _ = self.tx.try_send(AppSignal::TaskEvent(event));
+    }
+
+    fn on_queue_changed(&self) {
+        let _ = self.tx.try_send(AppSignal::QueueChanged);
+    }
+
+    fn on_optimistic_task_enqueued(&self, _task: &CollectionTask) {
+        let _ = self.tx.try_send(AppSignal::QueueChanged);
+    }
+
+    fn on_collection_synced(&self, _username: &str, visible_collection: &UserCollection) {
+        if let Ok(mut map) = self.synced_collections.lock() {
+            map.insert(visible_collection.subject_id, visible_collection.clone());
+        }
+        let _ = self.tx.try_send(AppSignal::Notify);
+    }
+
+    fn on_task_ignored(&self, _task: &CollectionTask) {
+        let _ = self.tx.try_send(AppSignal::QueueChanged);
+    }
+}
+
+struct ProxyAwareOffsetSyncFactory {
+    proxy_holder: Arc<ProxyHolder>,
+}
+
+impl OffsetSyncStorageFactory for ProxyAwareOffsetSyncFactory {
+    fn create_storage(
+        &self,
+        config: &OffsetSyncConfig,
+        account: &str,
+    ) -> CoreResult<Arc<dyn OffsetSyncStorage>> {
+        let proxy = self.proxy_holder.get();
+        let guard = Arc::new(OffsetSyncHttpGuard::new(proxy.as_ref())?);
+        HttpOffsetSyncStorageFactory::new(guard).create_storage(config, account)
+    }
+}
+
+/// 暴露给 `bangumini-app` 的外部事件发送包装（避免暴露内部 `AppSignal` 细节）。
+#[derive(Debug, Clone)]
+pub enum AppSignalBridge {
+    WindowVisibilityChanged(bool),
+    HotkeyRecorded(HotkeyRecordEvent),
+    HotkeyEnabledChanged(bool),
+    ShowWindowRequested,
+}
+
+/// 中央 GPUI 状态与核心业务服务协调器。
+pub struct AppState {
+    runtime: Arc<tokio::runtime::Runtime>,
+    paths: AppPaths,
+    distribution_kind: DistributionKind,
+    config: NativeConfig,
+    proxy_holder: Arc<ProxyHolder>,
+    diagnostics: Arc<AuthDiagnosticsLogger>,
+    cred_store: Arc<dyn CredentialStore>,
+    auth_manager: AuthSessionManager,
+    oauth_server: Arc<OAuthServer>,
+    db: SqliteCache,
+    bangumi_client: Arc<BangumiClient>,
+    bangumi_public_client: Arc<BangumiClient>,
+    anilist_client: Arc<AniListClient>,
+    task_worker: Arc<CollectionTaskWorker>,
+    synced_collections_cache: Arc<StdMutex<HashMap<u64, UserCollection>>>,
+    collections_memory: HashMap<u8, PagedResponse<UserCollection>>,
+    calendar_memory: Option<Vec<CalendarItem>>,
+    airing_memory: HashMap<u64, AiringCacheRecord>,
+    auto_refresh_lifecycle: AutoRefreshLifecycle,
+    auto_refresh_gate: AutoRefreshGate,
+    stale_refresh: StaleRefreshCoordinator,
+    airing_force_window: Arc<ForceWindow>,
+    episodes_force_window: Arc<ForceWindow>,
+    offset_store: Arc<AiringOffsetAccountStore>,
+    offset_config_store: Arc<OffsetSyncConfigStore>,
+    offset_sync: Arc<OffsetSyncManager>,
+    update_client: Arc<UpdateClient>,
+    visibility_state: Arc<WindowVisibilityState>,
+    notifier: Arc<PlatformNotifier>,
+    cover_cache: Arc<CoverImageCache>,
+    shell_tx: Sender<ShellAction>,
+    signal_tx: Sender<AppSignal>,
+    keymap: Rc<RefCell<GpuiKeymap>>,
+
+    // ---- UI 响应式状态 ----
+    auth_loading: bool,
+    authenticated: bool,
+    username: String,
+    session_revision: u64,
+    username_lookup_failed: bool,
+    username_lookup_in_flight: bool,
+
+    route: Route,
+    route_params: RouteParams,
+    nav_stack: Vec<RouteEntry>,
+
+    queue_snapshot: Vec<CollectionTask>,
+    sync_queue_expanded: bool,
+    filter_palette_open: bool,
+    proxy_modal_open: bool,
+    fetching_count: usize,
+
+    airing_offsets: AiringOffsets,
+    offset_sync_status: OffsetSyncStatus,
+
+    available_update: Option<AvailableUpdate>,
+    update_dismissed: bool,
+    update_checking: bool,
+    last_migration_error: Option<String>,
+    last_recorded_hotkey: Option<HotkeyRecordEvent>,
+    shortcut_enabled_runtime: bool,
+}
+
+impl AppState {
+    /// 构建并启动 `AppState`（由 `BanguminiRootView` 在窗口打开时调用）。
+    pub fn initialize(
+        visibility_state: Arc<WindowVisibilityState>,
+        shell_tx: Sender<ShellAction>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("bangumini-tokio")
+                .build()
+                .expect("failed to initialize Tokio runtime"),
+        );
+
+        let paths = AppPaths::resolve().expect("failed to resolve Bangumini Windows paths");
+        let _ = paths.ensure_runtime_dirs();
+        let distribution_kind = detect_distribution_kind();
+
+        let initial_config =
+            load_native_config_or_default(&paths.config_path).unwrap_or_default();
+        let proxy_holder = Arc::new(ProxyHolder::new(Some(initial_config.proxy.clone())));
+        set_fullscreen_suppress_enabled(initial_config.shortcut.fullscreen_suppress);
+
+        let diagnostics = Arc::new(AuthDiagnosticsLogger::new(
+            &paths.logs_dir,
+            DEFAULT_APP_VERSION,
+        ));
+        let cred_store: Arc<dyn CredentialStore> = Arc::new(WindowsAuthCredentialStore::new());
+        let auth_manager = AuthSessionManager::new(
+            cred_store.clone(),
+            diagnostics.clone(),
+            proxy_holder.clone(),
+        );
+        let oauth_server = Arc::new(OAuthServer::new(proxy_holder.clone(), diagnostics.clone()));
+
+        let db = SqliteCache::open(&paths.db_path).expect("failed to open bangumini.db");
+        let bangumi_client = Arc::new(BangumiClient::new(
+            proxy_holder.clone(),
+            Arc::new(auth_manager.clone()),
+        ));
+        let bangumi_public_client = Arc::new(BangumiClient::new(
+            proxy_holder.clone(),
+            Arc::new(bangumini_core::api::NoAuthProvider),
+        ));
+        let anilist_client = Arc::new(AniListClient::new(proxy_holder.clone()));
+
+        let (signal_tx, signal_rx) = async_channel::unbounded::<AppSignal>();
+
+        let synced_collections_cache = Arc::new(StdMutex::new(HashMap::new()));
+        let observer = Arc::new(SignalTaskObserver {
+            tx: signal_tx.clone(),
+            synced_collections: synced_collections_cache.clone(),
+        });
+        let notifier = Arc::new(PlatformNotifier::new(Some(visibility_state.clone())));
+        let task_api = Arc::new(BangumiTaskApi {
+            client: bangumi_client.clone(),
+        });
+
+        let auth_for_login_check = auth_manager.clone();
+        let vis_for_focus = visibility_state.clone();
+        let task_worker = Arc::new(CollectionTaskWorker::new(
+            db.clone(),
+            Arc::new(DefaultCollectionTaskExecutor::new(task_api)),
+            observer,
+            Some(notifier.clone()),
+            Arc::new(move || auth_for_login_check.is_logged_in()),
+            Arc::new(move || !vis_for_focus.is_show_guard_active()),
+        ));
+        let _ = task_worker.recover_on_startup();
+
+        let auto_refresh_lifecycle = AutoRefreshLifecycle::new();
+        let auto_refresh_gate = AutoRefreshGate::default();
+        let stale_refresh = StaleRefreshCoordinator::new();
+        let airing_force_window = Arc::new(ForceWindow::default());
+        let episodes_force_window = Arc::new(ForceWindow::default());
+
+        let offset_store = Arc::new(AiringOffsetAccountStore::open_file(&paths.airing_offsets_path));
+        offset_store.initialize();
+
+        let secret_storage: Arc<dyn SecretStorage> = Arc::new(WindowsOffsetSyncSecretStorage::new());
+        let offset_config_store = Arc::new(OffsetSyncConfigStore::new(secret_storage));
+        let storage_factory: Arc<dyn OffsetSyncStorageFactory> =
+            Arc::new(ProxyAwareOffsetSyncFactory {
+                proxy_holder: proxy_holder.clone(),
+            });
+        let mut sync_opts = OffsetSyncManagerOptions::new(
+            offset_store.clone(),
+            offset_config_store.clone(),
+            storage_factory,
+        );
+        sync_opts.runtime = Some(runtime.handle().clone());
+        let offset_sync = OffsetSyncManager::new(sync_opts);
+
+        let update_client = Arc::new(UpdateClient::new(proxy_holder.clone()));
+        let cover_cache = Arc::new(CoverImageCache::new(
+            paths.covers_dir.clone(),
+            db.clone(),
+            proxy_holder.clone(),
+        ));
+
+        let cached_username = initial_config.cached_username.clone().unwrap_or_default();
+        let initial_offsets = offset_store.offsets_snapshot();
+        let initial_sync_status = offset_sync.snapshot();
+        let initial_queue = task_worker.get_queue().unwrap_or_default();
+
+        // 订阅后台事件转发到 GPUI 主循环
+        let offset_tx = signal_tx.clone();
+        offset_store.subscribe_offsets(move || {
+            let _ = offset_tx.try_send(AppSignal::OffsetsChanged);
+        });
+        let sync_tx = signal_tx.clone();
+        offset_sync.subscribe(move || {
+            let _ = sync_tx.try_send(AppSignal::OffsetSyncStatusChanged);
+        });
+
+        let mut auth_events = auth_manager.subscribe();
+        let auth_tx = signal_tx.clone();
+        runtime.spawn(async move {
+            while let Ok(ev) = auth_events.recv().await {
+                match ev {
+                    AuthEvent::AuthChanged { revision } => {
+                        let _ = auth_tx.send(AppSignal::AuthChanged { revision }).await;
+                    }
+                    AuthEvent::AuthInvalidated { revision } => {
+                        let _ = auth_tx.send(AppSignal::AuthInvalidated { revision }).await;
+                    }
+                }
+            }
+        });
+
+        let refresh_rx = auto_refresh_lifecycle.subscribe();
+        let refresh_tx = signal_tx.clone();
+        runtime.spawn(async move {
+            while refresh_rx.recv().await.is_ok() {
+                let _ = refresh_tx.send(AppSignal::AutoRefreshRequested).await;
+            }
+        });
+
+        let mut state = Self {
+            runtime: runtime.clone(),
+            paths,
+            distribution_kind,
+            config: initial_config,
+            proxy_holder,
+            diagnostics,
+            cred_store,
+            auth_manager,
+            oauth_server,
+            db,
+            bangumi_client,
+            bangumi_public_client,
+            anilist_client,
+            task_worker,
+            synced_collections_cache,
+            collections_memory: HashMap::new(),
+            calendar_memory: None,
+            airing_memory: HashMap::new(),
+            auto_refresh_lifecycle,
+            auto_refresh_gate,
+            stale_refresh,
+            airing_force_window,
+            episodes_force_window,
+            offset_store,
+            offset_config_store,
+            offset_sync,
+            update_client,
+            visibility_state,
+            notifier,
+            cover_cache,
+            shell_tx,
+            signal_tx: signal_tx.clone(),
+            keymap: Rc::new(RefCell::new(GpuiKeymap::new())),
+            auth_loading: true,
+            authenticated: false,
+            username: cached_username,
+            session_revision: 0,
+            username_lookup_failed: false,
+            username_lookup_in_flight: false,
+            route: Route::Login,
+            route_params: RouteParams::default(),
+            nav_stack: Vec::new(),
+            queue_snapshot: initial_queue,
+            sync_queue_expanded: false,
+            filter_palette_open: false,
+            proxy_modal_open: false,
+            fetching_count: 0,
+            airing_offsets: initial_offsets,
+            offset_sync_status: initial_sync_status,
+            available_update: None,
+            update_dismissed: false,
+            update_checking: false,
+            last_migration_error: None,
+            last_recorded_hotkey: None,
+            shortcut_enabled_runtime: true,
+        };
+
+        state.spawn_signal_pump(signal_rx, cx);
+        state.run_startup_sequence(cx);
+
+        state
+    }
+
+    /// 供 `bangumini-app` 主循环将 OS 平台事件推入 `AppState`。
+    pub fn forward_platform_signal(&self, signal: AppSignalBridge) {
+        let mapped = match signal {
+            AppSignalBridge::WindowVisibilityChanged(visible) => {
+                self.auto_refresh_lifecycle
+                    .notify_visibility(visible, current_time_ms());
+                self.offset_sync.set_app_active(visible);
+                if visible {
+                    AppSignal::CheckUpdateOnFocus
+                } else {
+                    AppSignal::Notify
+                }
+            }
+            AppSignalBridge::HotkeyRecorded(ev) => AppSignal::HotkeyRecorded(ev),
+            AppSignalBridge::HotkeyEnabledChanged(enabled) => {
+                AppSignal::HotkeyToggleChanged(enabled)
+            }
+            AppSignalBridge::ShowWindowRequested => AppSignal::ShowWindowRequested,
+        };
+        let _ = self.signal_tx.try_send(mapped);
+    }
+
+    fn spawn_signal_pump(&self, rx: Receiver<AppSignal>, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            while let Ok(signal) = rx.recv().await {
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        this.handle_signal(signal, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_signal(&mut self, signal: AppSignal, cx: &mut Context<Self>) {
+        match signal {
+            AppSignal::Notify => {
+                cx.notify();
+            }
+            AppSignal::AuthChanged { revision } => {
+                self.session_revision = revision;
+                self.authenticated = self.auth_manager.is_logged_in();
+                self.username = self.resolved_username();
+                self.collections_memory.clear();
+                self.username_lookup_failed = false;
+                if self.authenticated {
+                    if self.route == Route::Login {
+                        self.route = Route::Collections;
+                    }
+                    self.ensure_username_and_account_sync(cx);
+                    self.kick_collection_worker(cx);
+                }
+                cx.notify();
+            }
+            AppSignal::AuthInvalidated { revision } => {
+                self.session_revision = revision;
+                self.authenticated = false;
+                self.username.clear();
+                self.collections_memory.clear();
+                self.route = Route::Login;
+                self.nav_stack.clear();
+                let sync = self.offset_sync.clone();
+                self.runtime.spawn(async move {
+                    let _ = sync.set_account(None).await;
+                });
+                cx.notify();
+            }
+            AppSignal::QueueChanged => {
+                self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+                if self.queue_snapshot.is_empty() {
+                    self.sync_queue_expanded = false;
+                }
+                cx.notify();
+            }
+            AppSignal::TaskEvent(_event) => {
+                self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+                cx.notify();
+            }
+            AppSignal::OffsetsChanged => {
+                self.airing_offsets = self.offset_store.offsets_snapshot();
+                cx.notify();
+            }
+            AppSignal::OffsetSyncStatusChanged => {
+                self.offset_sync_status = self.offset_sync.snapshot();
+                cx.notify();
+            }
+            AppSignal::AutoRefreshRequested => {
+                if self.authenticated && !self.username.is_empty() {
+                    self.consume_and_run_auto_refresh(cx);
+                }
+            }
+            AppSignal::HotkeyRecorded(ev) => {
+                self.last_recorded_hotkey = Some(ev);
+                cx.notify();
+            }
+            AppSignal::HotkeyToggleChanged(enabled) => {
+                self.shortcut_enabled_runtime = enabled;
+                self.notifier.show_toast(ToastRequest {
+                    message: if enabled {
+                        "全局快捷键已启用".to_string()
+                    } else {
+                        "全局快捷键已禁用".to_string()
+                    },
+                    variant: bangumini_core::traits::ToastVariant::Success,
+                    width: None,
+                    duration_ms: Some(1600),
+                });
+                cx.notify();
+            }
+            AppSignal::CheckUpdateOnFocus => {
+                self.maybe_auto_check_update(cx);
+            }
+            AppSignal::ShowWindowRequested => {
+                let _ = self.shell_tx.try_send(ShellAction::ShowWindow);
+            }
+        }
+    }
+
+    /// 启动初始化管线（WebView2 只读迁移 -> 凭证加载 -> 过期缓存清理 -> 自动刷新 -> 更新检查）。
+    fn run_startup_sequence(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        let cred_store = self.cred_store.clone();
+        let auth_manager = self.auth_manager.clone();
+        let proxy_holder = self.proxy_holder.clone();
+        let db = self.db.clone();
+        let offset_sync = self.offset_sync.clone();
+        let runtime = self.runtime.clone();
+        let diagnostics = self.diagnostics.clone();
+
+        cx.spawn(async move |weak, cx| {
+            // 1. WebView2 localStorage 一次性无感迁移 + AuthSessionManager 初始化 + 过期缓存清理
+            let (migration, auth_res, expired_paths) = runtime
+                .spawn(async move {
+                    let migration =
+                        migrate_from_webview2(&paths.webview2_migration_paths(), cred_store.as_ref())
+                            .await;
+                    let cfg = migration.config().clone();
+                    proxy_holder.set(Some(cfg.proxy.clone()));
+                    set_fullscreen_suppress_enabled(cfg.shortcut.fullscreen_suppress);
+
+                    let auth_res = auth_manager.initialize().await;
+                    if let WebView2MigrationOutcome::FailedFallback { .. } = &migration {
+                        diagnostics.record_auth_event(
+                            DiagnosticSource::Frontend,
+                            "session.started",
+                            json!({
+                                "hasToken": auth_manager.is_logged_in(),
+                                "hasRefreshToken": false,
+                                "hasExpiresAt": false,
+                            }),
+                        );
+                    }
+
+                    let expired = db.cleanup_expired_cache().unwrap_or_default();
+                    if !expired.is_empty() {
+                        delete_cached_files(&paths.covers_dir, expired.clone()).await;
+                    }
+                    (migration, auth_res, expired.len())
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        WebView2MigrationOutcome::FailedFallback {
+                            config: NativeConfig::default(),
+                            error: e.to_string(),
+                        },
+                        Ok(()),
+                        0,
+                    )
+                });
+            let _ = expired_paths;
+
+            let _ = weak.update(cx, |this, cx| {
+                let cfg = migration.config().clone();
+                if let WebView2MigrationOutcome::FailedFallback { error, .. } = &migration {
+                    this.last_migration_error = Some(error.clone());
+                } else {
+                    this.last_migration_error = None;
+                }
+                this.config = cfg.clone();
+
+                // 若配置了非默认快捷键，通知平台层重挂
+                if cfg.shortcut.accelerator != DEFAULT_SHORTCUT_ACCELERATOR {
+                    let _ = this
+                        .shell_tx
+                        .try_send(ShellAction::RegisterGlobalShortcut(cfg.shortcut.accelerator.clone()));
+                }
+                let _ = this
+                    .shell_tx
+                    .try_send(ShellAction::SetFullscreenSuppress(cfg.shortcut.fullscreen_suppress));
+
+                let _ = auth_res;
+                this.auth_loading = false;
+                this.authenticated = this.auth_manager.is_logged_in();
+                this.session_revision = this.auth_manager.auth_session_revision();
+                this.username = this.resolved_username();
+
+                if this.authenticated {
+                    this.route = Route::Collections;
+                    this.ensure_username_and_account_sync(cx);
+                    this.kick_collection_worker(cx);
+                } else {
+                    this.route = Route::Login;
+                    let sync = offset_sync.clone();
+                    this.runtime.spawn(async move {
+                        let _ = sync.set_account(None).await;
+                    });
+                }
+
+                this.auto_refresh_lifecycle.start(true, current_time_ms());
+                this.maybe_auto_check_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn resolved_username(&self) -> String {
+        let from_auth = self.auth_manager.get_username();
+        if !from_auth.is_empty() {
+            return from_auth;
+        }
+        self.config.cached_username.clone().unwrap_or_default()
+    }
+
+    fn ensure_username_and_account_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.authenticated {
+            return;
+        }
+        let account_now = if self.username.is_empty() {
+            None
+        } else {
+            Some(self.username.clone())
+        };
+        if let Some(ref acc) = account_now {
+            let sync = self.offset_sync.clone();
+            let acc_clone = acc.clone();
+            self.runtime.spawn(async move {
+                let _ = sync.set_account(Some(&acc_clone)).await;
+            });
+        }
+
+        if self.username_lookup_in_flight {
+            return;
+        }
+        self.username_lookup_in_flight = true;
+        let expected_rev = self.session_revision;
+        let auth = self.auth_manager.clone();
+        let sync = self.offset_sync.clone();
+        let runtime = self.runtime.clone();
+
+        cx.spawn(async move |weak, cx| {
+            let fetched = runtime
+                .spawn(async move { auth.fetch_and_cache_username().await })
+                .await
+                .unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                this.username_lookup_in_flight = false;
+                if this.session_revision != expected_rev || !this.authenticated {
+                    return;
+                }
+                if fetched.is_empty() && this.username.is_empty() {
+                    this.username_lookup_failed = true;
+                    cx.notify();
+                    return;
+                }
+                let final_name = if fetched.is_empty() {
+                    this.username.clone()
+                } else {
+                    fetched
+                };
+                this.username_lookup_failed = false;
+                if this.username != final_name {
+                    this.username = final_name.clone();
+                    let _ = this.update_config(|cfg| {
+                        cfg.cached_username = Some(final_name.clone());
+                    });
+                }
+                let sync_clone = sync.clone();
+                let acc_clone = final_name;
+                this.runtime.spawn(async move {
+                    let _ = sync_clone.set_account(Some(&acc_clone)).await;
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- 认证 / OAuth ----------
+
+    pub fn auth_loading(&self) -> bool {
+        self.auth_loading
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn session_revision(&self) -> u64 {
+        self.session_revision
+    }
+
+    pub fn username_lookup_failed(&self) -> bool {
+        self.username_lookup_failed
+    }
+
+    pub fn retry_username_lookup(&mut self, cx: &mut Context<Self>) {
+        self.username_lookup_failed = false;
+        self.ensure_username_and_account_sync(cx);
+        cx.notify();
+    }
+
+    pub fn start_browser_oauth(&mut self, cx: &mut Context<Self>) {
+        let oauth = self.oauth_server.clone();
+        let auth = self.auth_manager.clone();
+        let diag = self.diagnostics.clone();
+        let runtime = self.runtime.clone();
+        let notifier = self.notifier.clone();
+        let shell_tx = self.shell_tx.clone();
+
+        diag.record_auth_event(DiagnosticSource::Frontend, "oauth.started", json!({}));
+        cx.spawn(async move |weak, cx| {
+            let join_res = runtime
+                .spawn(async move {
+                    let state = oauth.start_oauth().await?;
+                    oauth.wait_oauth_callback(&state).await
+                })
+                .await;
+            let res: CoreResult<AuthCredentials> = match join_res {
+                Ok(inner) => inner,
+                Err(e) => Err(CoreError::Other(e.to_string())),
+            };
+
+            match res {
+                Ok(creds) => {
+                    diag.record_auth_event(
+                        DiagnosticSource::Frontend,
+                        "oauth.callback_received",
+                        json!({
+                            "success": true,
+                            "hasAccessToken": !creds.access_token.is_empty(),
+                            "hasRefreshToken": creds.refresh_token.is_some(),
+                            "hasExpiresAt": creds.expires_at_ms.is_some(),
+                        }),
+                    );
+                    let _ = runtime
+                        .spawn(async move { auth.set_credentials(creds).await })
+                        .await;
+                    let _ = shell_tx.try_send(ShellAction::ShowWindow);
+                }
+                Err(err) => {
+                    diag.record_auth_event(DiagnosticSource::Frontend, "oauth.failed", json!({}));
+                    notifier.show_toast(ToastRequest::error(format!("登录失败：{err}")));
+                }
+            }
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub fn cancel_browser_oauth(&self) {
+        let oauth = self.oauth_server.clone();
+        self.runtime.spawn(async move {
+            oauth.cancel_session().await;
+        });
+    }
+
+    pub fn login_with_token(&mut self, token: String, cx: &mut Context<Self>) {
+        let auth = self.auth_manager.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let _ = runtime
+                .spawn(async move { auth.set_token(&token).await })
+                .await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub fn logout(&mut self, cx: &mut Context<Self>) {
+        let auth = self.auth_manager.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let _ = runtime
+                .spawn(async move { auth.clear_token(None).await })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let _ = this.update_config(|cfg| {
+                    cfg.cached_username = None;
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- 路由与导航 ----------
+
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    pub fn route_params(&self) -> &RouteParams {
+        &self.route_params
+    }
+
+    pub fn navigate(&mut self, route: Route, params: Option<RouteParams>, cx: &mut Context<Self>) {
+        if self.route != route {
+            self.nav_stack.push(RouteEntry {
+                route: self.route.clone(),
+                params: self.route_params.clone(),
+            });
+            if self.nav_stack.len() > 32 {
+                self.nav_stack.remove(0);
+            }
+        }
+        self.route = route;
+        if let Some(p) = params {
+            self.route_params = p;
+        }
+        self.filter_palette_open = false;
+        cx.notify();
+    }
+
+    pub fn navigate_tab(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.nav_stack.clear();
+        self.route = route;
+        self.route_params = RouteParams {
+            collection_type: Some(CollectionType::Doing),
+            ..Default::default()
+        };
+        self.filter_palette_open = false;
+        cx.notify();
+    }
+
+    pub fn open_subject_detail(&mut self, subject_id: i64, cx: &mut Context<Self>) {
+        self.navigate(Route::SubjectDetail(subject_id), None, cx);
+    }
+
+    pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.nav_stack.pop() {
+            self.route = prev.route;
+            self.route_params = prev.params;
+        } else if self.authenticated {
+            self.route = Route::Collections;
+        } else {
+            self.route = Route::Login;
+        }
+        cx.notify();
+    }
+
+    // ---------- 配置、代理与快捷键 ----------
+
+    pub fn config(&self) -> &NativeConfig {
+        &self.config
+    }
+
+    pub fn distribution_kind(&self) -> DistributionKind {
+        self.distribution_kind
+    }
+
+    pub fn update_config<F>(&mut self, mutate: F) -> CoreResult<()>
+    where
+        F: FnOnce(&mut NativeConfig),
+    {
+        mutate(&mut self.config);
+        save_native_config(&self.paths.config_path, &self.config)
+    }
+
+    pub fn save_proxy_config(&mut self, proxy: ProxyConfig, cx: &mut Context<Self>) -> CoreResult<()> {
+        self.proxy_holder.set(Some(proxy.clone()));
+        self.update_config(|cfg| cfg.proxy = proxy)?;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        let _ = self.update_config(|cfg| cfg.ui.sidebar_collapsed = collapsed);
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.ui.sidebar_collapsed;
+        self.set_sidebar_collapsed(next, cx);
+    }
+
+    pub fn set_shortcut_accelerator(
+        &mut self,
+        accelerator: String,
+        cx: &mut Context<Self>,
+    ) -> CoreResult<()> {
+        let trimmed = accelerator.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation("快捷键不能为空".to_string()));
+        }
+        self.update_config(|cfg| cfg.shortcut.accelerator = trimmed.clone())?;
+        let _ = self
+            .shell_tx
+            .try_send(ShellAction::RegisterGlobalShortcut(trimmed));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn set_fullscreen_suppress(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        set_fullscreen_suppress_enabled(enabled);
+        let _ = self.update_config(|cfg| cfg.shortcut.fullscreen_suppress = enabled);
+        let _ = self
+            .shell_tx
+            .try_send(ShellAction::SetFullscreenSuppress(enabled));
+        cx.notify();
+    }
+
+    pub fn is_shortcut_enabled_runtime(&self) -> bool {
+        self.shortcut_enabled_runtime
+    }
+
+    pub fn last_recorded_hotkey(&self) -> Option<&HotkeyRecordEvent> {
+        self.last_recorded_hotkey.as_ref()
+    }
+
+    pub fn start_hotkey_recording(&mut self) {
+        self.last_recorded_hotkey = None;
+        let _ = self.shell_tx.try_send(ShellAction::StartHotkeyRecording);
+    }
+
+    pub fn stop_hotkey_recording(&self) {
+        let _ = self.shell_tx.try_send(ShellAction::StopHotkeyRecording);
+    }
+
+    pub fn rerun_webview2_migration(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.webview2_migration_paths();
+        let cred_store = self.cred_store.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let outcome = runtime
+                .spawn(async move { migrate_from_webview2(&paths, cred_store.as_ref()).await })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(out) = outcome {
+                    this.config = out.config().clone();
+                    this.proxy_holder.set(Some(this.config.proxy.clone()));
+                    set_fullscreen_suppress_enabled(this.config.shortcut.fullscreen_suppress);
+                    match out {
+                        WebView2MigrationOutcome::FailedFallback { error, .. } => {
+                            this.last_migration_error = Some(error);
+                            this.notifier.show_toast(ToastRequest::error("导入旧版配置失败"));
+                        }
+                        _ => {
+                            this.last_migration_error = None;
+                            this.notifier.show_toast(ToastRequest::success("已导入旧版配置"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- UI 浮层 / 快捷键表 ----------
+
+    pub fn keymap(&self) -> &Rc<RefCell<GpuiKeymap>> {
+        &self.keymap
+    }
+
+    pub fn is_filter_palette_open(&self) -> bool {
+        self.filter_palette_open
+    }
+
+    pub fn set_filter_palette_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.filter_palette_open = open;
+        cx.notify();
+    }
+
+    pub fn is_proxy_modal_open(&self) -> bool {
+        self.proxy_modal_open
+    }
+
+    pub fn set_proxy_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.proxy_modal_open = open;
+        cx.notify();
+    }
+
+    pub fn is_sync_queue_expanded(&self) -> bool {
+        self.sync_queue_expanded
+    }
+
+    pub fn set_sync_queue_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.sync_queue_expanded = expanded;
+        cx.notify();
+    }
+
+    pub fn is_fetching(&self) -> bool {
+        self.fetching_count > 0
+            || self.auto_refresh_gate.in_flight()
+            || self
+                .stale_refresh
+                .has_cache_refresh_in_flight(&[CALENDAR_CACHE_KEY])
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.visibility_state.is_pinned()
+    }
+
+    pub fn toggle_pinned(&mut self, cx: &mut Context<Self>) {
+        let next = !self.visibility_state.is_pinned();
+        self.visibility_state.set_pinned(next);
+        let _ = self.shell_tx.try_send(ShellAction::SetPinned(next));
+        cx.notify();
+    }
+
+    pub fn hide_window(&self) {
+        let _ = self.shell_tx.try_send(ShellAction::HideWindow);
+    }
+
+    pub fn show_window(&self) {
+        let _ = self.shell_tx.try_send(ShellAction::ShowWindow);
+    }
+
+    pub fn quit_app(&self) {
+        let _ = self.shell_tx.try_send(ShellAction::Quit);
+    }
+
+    // ---------- 通知与剪贴板 ----------
+
+    pub fn show_toast(&self, toast: ToastRequest) {
+        self.notifier.show_toast(toast);
+    }
+
+    pub fn open_external_url(&self, url: &str) -> CoreResult<()> {
+        self.notifier.open_external_url(url)
+    }
+
+    pub fn copy_to_clipboard(&self, text: &str) -> CoreResult<()> {
+        write_clipboard_text(text)
+    }
+
+    // ---------- 离线收藏队列 ----------
+
+    pub fn queue_snapshot(&self) -> &[CollectionTask] {
+        &self.queue_snapshot
+    }
+
+    pub fn optimistic_patch_for_subject(
+        &self,
+        subject_id: u64,
+    ) -> Option<bangumini_core::cache::CollectionPatch> {
+        get_optimistic_collection_patch_for_subject(subject_id, &self.queue_snapshot)
+    }
+
+    pub fn enqueue_set_collection_type(
+        &mut self,
+        payload: SetCollectionTypeTaskPayload,
+        cx: &mut Context<Self>,
+    ) -> CoreResult<Option<CollectionTask>> {
+        let task = self.task_worker.enqueue_set_collection_type(payload)?;
+        self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.kick_collection_worker(cx);
+        cx.notify();
+        Ok(task)
+    }
+
+    pub fn enqueue_set_progress(
+        &mut self,
+        payload: SetProgressTaskPayload,
+        cx: &mut Context<Self>,
+    ) -> CoreResult<Option<CollectionTask>> {
+        let task = self.task_worker.enqueue_set_progress(payload)?;
+        self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.kick_collection_worker(cx);
+        cx.notify();
+        Ok(task)
+    }
+
+    pub fn enqueue_complete_progress(
+        &mut self,
+        payload: CompleteProgressTaskPayload,
+        cx: &mut Context<Self>,
+    ) -> CoreResult<Option<CollectionTask>> {
+        let task = self.task_worker.enqueue_complete_progress(payload)?;
+        self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.kick_collection_worker(cx);
+        cx.notify();
+        Ok(task)
+    }
+
+    pub fn retry_collection_task(&mut self, id: &str, cx: &mut Context<Self>) -> CoreResult<()> {
+        self.task_worker.retry_task(id)?;
+        self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.kick_collection_worker(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn ignore_collection_task(&mut self, id: &str, cx: &mut Context<Self>) -> CoreResult<()> {
+        self.task_worker.ignore_task(id)?;
+        self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        if self.queue_snapshot.is_empty() {
+            self.sync_queue_expanded = false;
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn kick_collection_worker(&self, cx: &mut Context<Self>) {
+        if !self.authenticated {
+            return;
+        }
+        let worker = self.task_worker.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let next_run_at = runtime
+                .spawn(async move { worker.kick().await })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+
+            let _ = weak.update(cx, |this, cx| {
+                this.queue_snapshot = this.task_worker.get_queue().unwrap_or_default();
+                cx.notify();
+                if let Some(run_at) = next_run_at {
+                    let delay_ms = (run_at - current_time_ms()).max(1000) as u64;
+                    let worker_retry = this.task_worker.clone();
+                    let rt_retry = this.runtime.clone();
+                    cx.spawn(async move |weak2, cx2| {
+                        let _ = rt_retry
+                            .spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                                let _ = worker_retry.kick().await;
+                            })
+                            .await;
+                        let _ = weak2.update(cx2, |this2, cx2| {
+                            this2.queue_snapshot = this2.task_worker.get_queue().unwrap_or_default();
+                            cx2.notify();
+                        });
+                    })
+                    .detach();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---------- 列表增量刷新 (`collections-refresh` + `auto-refresh`) ----------
+
+    fn consume_and_run_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        let requested_at = self.auto_refresh_lifecycle.consume();
+        if requested_at == 0 {
+            return;
+        }
+        let col_type = self
+            .route_params
+            .collection_type
+            .unwrap_or(CollectionType::Doing);
+        let scope = format!("{}:{}", self.username, col_type.as_u8());
+        if !self
+            .auto_refresh_gate
+            .can_auto_refresh(&scope, current_time_ms())
+        {
+            return;
+        }
+        self.trigger_collections_refresh(
+            CollectionsRefreshTrigger::Auto,
+            col_type,
+            col_type == CollectionType::Doing,
+            cx,
+        );
+    }
+
+    pub fn trigger_collections_refresh(
+        &mut self,
+        trigger: CollectionsRefreshTrigger,
+        collection_type: CollectionType,
+        include_schedule: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.authenticated || self.username.is_empty() {
+            return;
+        }
+        if !self.auto_refresh_gate.try_begin() {
+            return;
+        }
+        let scope = format!("{}:{}", self.username, collection_type.as_u8());
+        self.auto_refresh_gate
+            .mark_started(&scope, current_time_ms());
+
+        if trigger == CollectionsRefreshTrigger::Manual {
+            self.airing_force_window.request_now();
+            self.episodes_force_window.request_now();
+        }
+
+        let uname = self.username.clone();
+        let cache_key = get_collections_cache_key(collection_type, &uname);
+        let client = self.bangumi_client.clone();
+        let db = self.db.clone();
+        let worker = self.task_worker.clone();
+        let baseline = self.collections_memory.get(&collection_type.as_u8()).cloned();
+        let baseline_calendar = self.calendar_memory.clone();
+        let stale = self.stale_refresh.clone();
+        let gate = self.auto_refresh_gate.clone();
+        let runtime = self.runtime.clone();
+        let notifier = self.notifier.clone();
+
+        self.fetching_count += 1;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let (result, next_page, next_cal) = runtime
+                .spawn(async move {
+                    let _col_guard = stale.begin_cache_refresh(cache_key.clone());
+                    let include_calendar = include_schedule && collection_type == CollectionType::Doing;
+                    let _cal_guard = include_calendar
+                        .then(|| stale.begin_cache_refresh(CALENDAR_CACHE_KEY));
+
+                    let mut out = CollectionsRefreshResult::default();
+                    let tasks: Vec<CollectionTask> = worker
+                        .get_queue()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| bangumini_core::queue::task_username(t) == uname)
+                        .collect();
+
+                    if trigger == CollectionsRefreshTrigger::Auto && !tasks.is_empty() {
+                        gate.end();
+                        return (out, None, None);
+                    }
+
+                    let col_fut = async {
+                        let mut col_failed = false;
+                        let mut changed_cnt = 0usize;
+                        let mut added_cnt = 0usize;
+                        let mut removed_cnt = 0usize;
+                        let mut next_page: Option<PagedResponse<UserCollection>> = None;
+
+                        let network = if collection_type == CollectionType::Doing {
+                            client
+                                .get_all_user_collections(&uname, Some(CollectionType::Doing))
+                                .await
+                        } else {
+                            client
+                                .get_user_collections(&UserCollectionsParams {
+                                    username: uname.clone(),
+                                    subject_type: None,
+                                    collection_type: Some(collection_type),
+                                    limit: Some(100),
+                                    offset: None,
+                                })
+                                .await
+                        };
+                        match network {
+                            Ok(mut page) => {
+                                backfill_total_episodes_from_cache(&db, &mut page.data);
+                                let server_by_id: HashMap<u64, UserCollection> = page
+                                    .data
+                                    .iter()
+                                    .map(|c| (c.subject_id, c.clone()))
+                                    .collect();
+                                let pending_ids: HashSet<u64> = tasks
+                                    .iter()
+                                    .map(bangumini_core::queue::task_subject_id)
+                                    .collect();
+                                let mut fallbacks = Vec::new();
+                                for sid in &pending_ids {
+                                    if let Ok(Some(c)) = db.read_cached_collection(&uname, *sid) {
+                                        fallbacks.push(c);
+                                    }
+                                }
+                                let merged = merge_pending_collection_tasks(
+                                    &page,
+                                    baseline.as_ref(),
+                                    &tasks,
+                                    &fallbacks,
+                                    &uname,
+                                    collection_type,
+                                );
+                                let complete = collection_type == CollectionType::Doing;
+                                let diff = diff_collection_list(baseline.as_ref(), &merged, complete);
+                                changed_cnt = diff.changed_ids.len();
+                                added_cnt = diff.added_ids.len();
+                                removed_cnt = diff.removed_ids.len();
+
+                                let persistable: Vec<UserCollection> = diff
+                                    .changed_items
+                                    .iter()
+                                    .filter(|item| {
+                                        !pending_ids.contains(&item.subject_id)
+                                            && server_by_id.get(&item.subject_id) == Some(*item)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if !persistable.is_empty() {
+                                    let previews: Vec<Subject> =
+                                        persistable.iter().map(|c| c.subject.clone()).collect();
+                                    let _ = db.write_cached_subject_previews(&previews);
+                                    for item in &persistable {
+                                        let _ = db.write_cached_collection(&uname, item);
+                                    }
+                                }
+                                if diff.changed {
+                                    let _ = db.write_cached_value(&cache_key, &diff.data);
+                                    next_page = Some(diff.data);
+                                }
+                            }
+                            Err(_) => {
+                                col_failed = true;
+                            }
+                        }
+                        (col_failed, changed_cnt, added_cnt, removed_cnt, next_page)
+                    };
+
+                    let cal_fut = async {
+                        let mut cal_failed = false;
+                        let mut cal_changed = false;
+                        let mut next_cal: Option<Vec<CalendarItem>> = None;
+                        if !include_calendar {
+                            return (cal_failed, cal_changed, next_cal);
+                        }
+                        match client.get_calendar().await {
+                            Ok(incoming) => {
+                                let diff = diff_calendar(baseline_calendar.as_deref(), &incoming);
+                                if diff.changed {
+                                    cal_changed = true;
+                                    if !diff.changed_subjects.is_empty() {
+                                        let subjects: Vec<Subject> =
+                                            diff.changed_subjects.iter().map(Subject::from).collect();
+                                        let _ = db.write_cached_subject_previews(&subjects);
+                                    }
+                                    let _ = db.write_cached_value(CALENDAR_CACHE_KEY, &diff.calendar);
+                                    next_cal = Some(diff.calendar);
+                                }
+                            }
+                            Err(_) => {
+                                cal_failed = true;
+                            }
+                        }
+                        (cal_failed, cal_changed, next_cal)
+                    };
+
+                    let (
+                        (col_failed, changed_cnt, added_cnt, removed_cnt, updated_page),
+                        (cal_failed, cal_changed, updated_cal),
+                    ) = tokio::join!(col_fut, cal_fut);
+                    if col_failed {
+                        out.failed.push("收藏".to_string());
+                    }
+                    if cal_failed {
+                        out.failed.push("日历".to_string());
+                    }
+                    out.changed_collections = changed_cnt;
+                    out.added_collections = added_cnt;
+                    out.removed_collections = removed_cnt;
+                    out.calendar_changed = cal_changed;
+                    gate.end();
+
+                    if let Some(CollectionsRefreshToast { message, variant }) =
+                        get_collections_refresh_toast(&out, trigger)
+                    {
+                        notifier.show_toast(ToastRequest {
+                            message,
+                            variant,
+                            width: None,
+                            duration_ms: None,
+                        });
+                    }
+                    (out, updated_page, updated_cal)
+                })
+                .await
+                .unwrap_or_default();
+
+            let _ = result;
+            let _ = weak.update(cx, |this, cx| {
+                this.fetching_count = this.fetching_count.saturating_sub(1);
+                if let Some(page) = next_page {
+                    this.collections_memory.insert(collection_type.as_u8(), page);
+                }
+                if let Some(cal) = next_cal {
+                    this.calendar_memory = Some(cal);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn collections_memory(&self) -> &HashMap<u8, PagedResponse<UserCollection>> {
+        &self.collections_memory
+    }
+
+    pub fn set_collections_memory(
+        &mut self,
+        collection_type: CollectionType,
+        page: PagedResponse<UserCollection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.collections_memory.insert(collection_type.as_u8(), page);
+        cx.notify();
+    }
+
+    pub fn calendar_memory(&self) -> Option<&Vec<CalendarItem>> {
+        self.calendar_memory.as_ref()
+    }
+
+    pub fn set_calendar_memory(&mut self, cal: Vec<CalendarItem>, cx: &mut Context<Self>) {
+        self.calendar_memory = Some(cal);
+        cx.notify();
+    }
+
+    pub fn airing_memory(&self) -> &HashMap<u64, AiringCacheRecord> {
+        &self.airing_memory
+    }
+
+    pub fn set_airing_memory_entry(
+        &mut self,
+        subject_id: u64,
+        record: AiringCacheRecord,
+        cx: &mut Context<Self>,
+    ) {
+        self.airing_memory.insert(subject_id, record);
+        cx.notify();
+    }
+
+    // ---------- 个人播出偏置与多端同步 ----------
+
+    pub fn airing_offsets(&self) -> &AiringOffsets {
+        &self.airing_offsets
+    }
+
+    pub fn airing_offset_days(&self, subject_id: u64) -> i32 {
+        self.airing_offsets.get(&subject_id).copied().unwrap_or(0)
+    }
+
+    pub fn set_airing_offset_days(&mut self, subject_id: u64, days: i32) -> CoreResult<()> {
+        self.offset_store.set_airing_offset_days(subject_id, days)?;
+        self.airing_offsets = self.offset_store.offsets_snapshot();
+        Ok(())
+    }
+
+    pub fn offset_sync_status(&self) -> &OffsetSyncStatus {
+        &self.offset_sync_status
+    }
+
+    pub fn is_bootstrap_blocked(&self) -> bool {
+        let missing_account = self.authenticated && self.username.is_empty();
+        let expected_account = if self.authenticated && !self.username.is_empty() {
+            Some(self.username.as_str())
+        } else {
+            None
+        };
+        missing_account
+            || !self.offset_sync_status.ready
+            || self.offset_sync_status.account.as_deref() != expected_account
+    }
+
+    pub fn is_bootstrap_local_failed(&self) -> bool {
+        let missing_account = self.authenticated && self.username.is_empty();
+        let expected_account = if self.authenticated && !self.username.is_empty() {
+            Some(self.username.as_str())
+        } else {
+            None
+        };
+        !missing_account
+            && self.offset_sync_status.account.as_deref() == expected_account
+            && self.offset_sync_status.phase == OffsetSyncPhase::Error
+    }
+
+    pub fn retry_offset_sync_account(&self) {
+        let sync = self.offset_sync.clone();
+        let account = if self.authenticated && !self.username.is_empty() {
+            Some(self.username.clone())
+        } else {
+            None
+        };
+        self.runtime.spawn(async move {
+            let _ = sync.set_account(account.as_deref()).await;
+        });
+    }
+
+    pub fn set_offset_sync_enabled(&self, enabled: bool) {
+        let sync = self.offset_sync.clone();
+        self.runtime.spawn(async move {
+            let _ = sync.set_enabled(enabled).await;
+        });
+    }
+
+    pub fn save_offset_sync_config(&self, cfg: OffsetSyncConfig) {
+        let sync = self.offset_sync.clone();
+        self.runtime.spawn(async move {
+            let _ = sync.save_config(&cfg).await;
+        });
+    }
+
+    pub fn disconnect_offset_sync(&self) {
+        let sync = self.offset_sync.clone();
+        self.runtime.spawn(async move {
+            let _ = sync.disconnect().await;
+        });
+    }
+
+    pub fn sync_offsets_now(&self) {
+        let sync = self.offset_sync.clone();
+        self.runtime.spawn(async move {
+            let _ = sync.sync_now().await;
+        });
+    }
+
+    pub fn resolve_offset_conflict(&self, subject_id: u64, choice: ConflictChoice) {
+        let sync = self.offset_sync.clone();
+        self.runtime.spawn(async move {
+            let _ = sync.resolve_conflict(subject_id, choice).await;
+        });
+    }
+
+    // ---------- 应用更新检查 (30 分钟节流) ----------
+
+    pub fn visible_update(&self) -> Option<&AvailableUpdate> {
+        if self.update_dismissed {
+            None
+        } else {
+            self.available_update.as_ref()
+        }
+    }
+
+    pub fn is_update_checking(&self) -> bool {
+        self.update_checking
+    }
+
+    pub fn maybe_auto_check_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        let now_ms = current_time_ms().max(0) as u64;
+        if !should_auto_check(&self.config.update, now_ms) {
+            return;
+        }
+        self.run_update_check(false, cx);
+    }
+
+    pub fn check_for_update_manual(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.run_update_check(true, cx);
+    }
+
+    fn run_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.update_checking = true;
+        let client = self.update_client.clone();
+        let runtime = self.runtime.clone();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = runtime
+                .spawn(async move { client.check_for_update().await })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_checking = false;
+                if let Ok(Ok(maybe_update)) = res {
+                    let now_ms = current_time_ms().max(0) as u64;
+                    let _ = this.update_config(|cfg| {
+                        record_check_success(&mut cfg.update, now_ms);
+                    });
+                    let filtered = if manual {
+                        maybe_update
+                    } else {
+                        filter_update_for_auto_check(&this.config.update, maybe_update)
+                    };
+                    if let Some(u) = filtered {
+                        this.available_update = Some(u);
+                        this.update_dismissed = false;
+                    } else {
+                        this.available_update = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_update(&mut self, cx: &mut Context<Self>) {
+        self.update_dismissed = true;
+        cx.notify();
+    }
+
+    pub fn skip_update_version(&mut self, version: &str, cx: &mut Context<Self>) {
+        let ver = version.to_string();
+        let _ = self.update_config(|cfg| skip_version(&mut cfg.update, &ver));
+        self.available_update = None;
+        self.update_dismissed = false;
+        cx.notify();
+    }
+
+    // ---------- 封面缓存 & 底层句柄访问 ----------
+
+    pub fn cover_cache(&self) -> &Arc<CoverImageCache> {
+        &self.cover_cache
+    }
+
+    pub fn ensure_cover_loaded(&self, remote_url: &str, cx: &mut Context<Self>) {
+        if self.cover_cache.has_in_flight(remote_url) {
+            return;
+        }
+        let cache = self.cover_cache.clone();
+        let url = remote_url.to_string();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let _ = runtime
+                .spawn(async move { cache.load_or_fetch(&url).await })
+                .await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub fn db(&self) -> &SqliteCache {
+        &self.db
+    }
+
+    pub fn bangumi_client(&self) -> &Arc<BangumiClient> {
+        &self.bangumi_client
+    }
+
+    pub fn bangumi_public_client(&self) -> &Arc<BangumiClient> {
+        &self.bangumi_public_client
+    }
+
+    pub fn anilist_client(&self) -> &Arc<AniListClient> {
+        &self.anilist_client
+    }
+
+    pub fn update_client(&self) -> &Arc<UpdateClient> {
+        &self.update_client
+    }
+
+    pub fn offset_store(&self) -> &Arc<AiringOffsetAccountStore> {
+        &self.offset_store
+    }
+
+    pub fn offset_sync(&self) -> &Arc<OffsetSyncManager> {
+        &self.offset_sync
+    }
+
+    pub fn offset_config_store(&self) -> &Arc<OffsetSyncConfigStore> {
+        &self.offset_config_store
+    }
+
+    pub fn synced_collection_snapshot(&self, subject_id: u64) -> Option<UserCollection> {
+        self.synced_collections_cache
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&subject_id).cloned())
+    }
+
+    pub fn airing_force_window(&self) -> &Arc<ForceWindow> {
+        &self.airing_force_window
+    }
+
+    pub fn episodes_force_window(&self) -> &Arc<ForceWindow> {
+        &self.episodes_force_window
+    }
+
+    pub fn stale_refresh(&self) -> &StaleRefreshCoordinator {
+        &self.stale_refresh
+    }
+
+    pub fn runtime(&self) -> &Arc<tokio::runtime::Runtime> {
+        &self.runtime
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn search_subjects_quick_title(&self) -> SharedString {
+        SharedString::from("Bangumini")
+    }
+}
+
+/// 辅助函数：将 `BangumiClient` 异步搜索结果用于测试或页内调用，保持公共类型导出完整。
+#[allow(dead_code)]
+fn _assert_search_params_in_scope(_: SearchSubjectsParams) {}
+
+static _BOOT_UNUSED_GUARD: AtomicBool = AtomicBool::new(false);

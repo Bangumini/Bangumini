@@ -393,20 +393,22 @@ impl BangumiClient {
         params: &UserCollectionsParams,
     ) -> Result<PagedResponse<UserCollection>, BangumiApiError> {
         let encoded_username = urlencoding::encode(&params.username);
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        if let Some(st) = params.subject_type.filter(|&v| v > 0) {
-            query.append_pair("subject_type", &st.to_string());
-        }
-        if let Some(ct) = params.collection_type {
-            query.append_pair("type", &ct.as_u8().to_string());
-        }
-        if let Some(limit) = params.limit.filter(|&v| v > 0) {
-            query.append_pair("limit", &limit.to_string());
-        }
-        if let Some(offset) = params.offset.filter(|&v| v > 0) {
-            query.append_pair("offset", &offset.to_string());
-        }
-        let qs = query.finish();
+        let qs = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(st) = params.subject_type.filter(|&v| v > 0) {
+                query.append_pair("subject_type", &st.to_string());
+            }
+            if let Some(ct) = params.collection_type {
+                query.append_pair("type", &ct.as_u8().to_string());
+            }
+            if let Some(limit) = params.limit.filter(|&v| v > 0) {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = params.offset.filter(|&v| v > 0) {
+                query.append_pair("offset", &offset.to_string());
+            }
+            query.finish()
+        };
         let path = if qs.is_empty() {
             format!("/v0/users/{encoded_username}/collections")
         } else {
