@@ -527,6 +527,7 @@ impl LayoutView {
             .gap_2()
             .flex_shrink_0()
             .items_center()
+            .overflow_hidden()
             .border_b_1()
             .border_color(RaycastTokens::line())
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -554,6 +555,7 @@ impl LayoutView {
             let input_wrap = div()
                 .id("layout-search-input-wrap")
                 .flex_1()
+                .min_w_0()
                 .max_w(px(448.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -584,9 +586,12 @@ impl LayoutView {
         header = header.child(
             h_flex()
                 .ml_auto()
-                .mr_10()
+                .mr(px(40.0))
+                .min_w_0()
+                .max_w(px(220.0))
                 .flex_shrink_0()
                 .items_center()
+                .overflow_hidden()
                 .child(self.fetch_indicator.clone()),
         );
 

@@ -55,6 +55,7 @@ impl FetchIndicator {
 
         let dot = div()
             .size(px(6.0))
+            .flex_shrink_0()
             .rounded_full()
             .bg(RaycastTokens::accent())
             .with_animation(
@@ -68,15 +69,19 @@ impl FetchIndicator {
             );
 
         h_flex()
-            .flex_shrink_0()
+            .min_w_0()
+            .max_w_full()
             .items_center()
             .gap_1p5()
+            .overflow_hidden()
             .child(dot)
             .child(
                 ShimmerText::new(self.label)
                     .duration(Duration::from_millis(1600))
                     .text_xs()
-                    .text_color(RaycastTokens::fg_tertiary()),
+                    .text_color(RaycastTokens::fg_tertiary())
+                    .whitespace_nowrap()
+                    .truncate(),
             )
             .into_any_element()
     }
@@ -111,7 +116,7 @@ impl FetchIndicatorView {
 impl Render for FetchIndicatorView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if !self.active {
-            return div().into_any_element();
+            return div().w_0().h_0().into_any_element();
         }
         FetchIndicator::with_label(true, self.label.clone()).into_element()
     }

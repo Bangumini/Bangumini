@@ -374,6 +374,34 @@ impl CoverImageCache {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_memory_image_for_test(
+        &self,
+        remote_url: &str,
+        image: Arc<RenderImage>,
+    ) {
+        self.failed_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(remote_url);
+        self.memory_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(remote_url.to_string(), image);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_failed_for_test(&self, remote_url: &str) {
+        self.memory_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(remote_url);
+        self.failed_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(remote_url.to_string(), current_time_ms());
+    }
 }
 
 async fn wait_in_flight(

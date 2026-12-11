@@ -1053,6 +1053,7 @@ pub struct SubjectDetailPage {
     right_scroll_handle: ScrollHandle,
     offset_control: Entity<AiringOffsetControl>,
     live_collection: Arc<StdMutex<(u64, LiveCollectionEntry)>>,
+    detail_cover_settled_url: Option<String>,
     shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
@@ -1077,12 +1078,24 @@ impl SubjectDetailPage {
         .detach();
 
         let cover_bus = app_state.read(cx).cover_bus().clone();
-        cx.observe(&cover_bus, |this, bus, cx| {
-            if let Some(ref sub) = this.detail_data.subject
-                && let Some(url) = get_large_subject_cover_url(&sub.images)
-                && bus.read(cx).has_url(url)
-            {
-                cx.notify();
+        cx.observe(&cover_bus, |this, _bus, cx| {
+            let Some(ref sub) = this.detail_data.subject else {
+                return;
+            };
+            let Some(url) = get_large_subject_cover_url(&sub.images) else {
+                return;
+            };
+            let cached_state = this.app_state.read(cx).cover_cache().get_cached(url);
+            match cached_state {
+                CoverState::Ready(_) | CoverState::Failed => {
+                    if this.detail_cover_settled_url.as_deref() != Some(url) {
+                        this.detail_cover_settled_url = Some(url.to_string());
+                        cx.notify();
+                    }
+                }
+                CoverState::Loading => {
+                    this.detail_cover_settled_url = None;
+                }
             }
         })
         .detach();
@@ -1100,6 +1113,7 @@ impl SubjectDetailPage {
             right_scroll_handle: ScrollHandle::new(),
             offset_control,
             live_collection,
+            detail_cover_settled_url: None,
             shortcut_handle,
         }
     }
@@ -1917,6 +1931,7 @@ impl Render for SubjectDetailPage {
             .gap_2()
             .flex_shrink_0()
             .items_center()
+            .overflow_hidden()
             .border_b_1()
             .border_color(RaycastTokens::line())
             .child(
@@ -1949,7 +1964,7 @@ impl Render for SubjectDetailPage {
                     ),
             )
             .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
+                div().flex_1().min_w_0().pr(px(40.0)).overflow_hidden().child(
                     Label::new(header_title.clone())
                         .text_xs()
                         .font_medium()
@@ -2320,6 +2335,14 @@ impl Render for SubjectDetailPage {
         if let Some(ref sub) = subject
             && let Some(cover_url) = get_large_subject_cover_url(&sub.images)
         {
+            match self.app_state.read(cx).cover_cache().get_cached(cover_url) {
+                CoverState::Ready(_) | CoverState::Failed => {
+                    self.detail_cover_settled_url = Some(cover_url.to_string());
+                }
+                CoverState::Loading => {
+                    self.detail_cover_settled_url = None;
+                }
+            }
             right_content = right_content.child(render_detail_cover(cover_url, &self.app_state, cx));
         }
 

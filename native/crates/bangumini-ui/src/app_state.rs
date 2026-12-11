@@ -2700,6 +2700,198 @@ impl AppState {
     pub fn search_subjects_quick_title(&self) -> SharedString {
         SharedString::from("Bangumini")
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_cover_test(root: &std::path::Path, cx: &mut Context<Self>) -> Self {
+        struct NoopCredentialStore;
+        impl CredentialStore for NoopCredentialStore {
+            fn load_auth(&self) -> BoxFuture<'_, CoreResult<Option<AuthCredentials>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn save_auth(&self, _creds: AuthCredentials) -> BoxFuture<'_, CoreResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn clear_auth(&self) -> BoxFuture<'_, CoreResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoopSecretStorage;
+        impl SecretStorage for NoopSecretStorage {
+            fn get_item<'a>(
+                &'a self,
+                _key: &'a str,
+            ) -> BoxFuture<'a, CoreResult<Option<String>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn set_item<'a>(
+                &'a self,
+                _key: &'a str,
+                _value: &'a str,
+            ) -> BoxFuture<'a, CoreResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn delete_item<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, CoreResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let paths = AppPaths::from_roots(root.join("roaming"), root.join("local"));
+        let _ = paths.ensure_runtime_dirs();
+        let db = SqliteCache::open_in_memory().expect("open in-memory sqlite cache");
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test tokio runtime"),
+        );
+        let proxy_holder = Arc::new(ProxyHolder::new(None));
+        let diagnostics = Arc::new(AuthDiagnosticsLogger::new(
+            &paths.logs_dir,
+            DEFAULT_APP_VERSION,
+        ));
+        let cred_store: Arc<dyn CredentialStore> = Arc::new(NoopCredentialStore);
+        let auth_manager = AuthSessionManager::new(
+            cred_store,
+            diagnostics.clone(),
+            proxy_holder.clone(),
+        );
+        let oauth_server = Arc::new(OAuthServer::new(proxy_holder.clone(), diagnostics));
+        let bangumi_client = Arc::new(BangumiClient::new(
+            proxy_holder.clone(),
+            Arc::new(auth_manager.clone()),
+        ));
+        let bangumi_public_client = Arc::new(BangumiClient::new(
+            proxy_holder.clone(),
+            Arc::new(bangumini_core::api::NoAuthProvider),
+        ));
+        let anilist_client = Arc::new(AniListClient::new(proxy_holder.clone()));
+        let (signal_tx, _signal_rx) = async_channel::unbounded::<AppSignal>();
+        let synced_collections_cache = Arc::new(StdMutex::new(HashMap::new()));
+        let observer = Arc::new(SignalTaskObserver {
+            tx: signal_tx.clone(),
+            synced_collections: synced_collections_cache.clone(),
+        });
+        let visibility_state = Arc::new(WindowVisibilityState::new());
+        let notifier = Arc::new(PlatformNotifier::new(Some(visibility_state.clone())));
+        let task_api = Arc::new(BangumiTaskApi {
+            client: bangumi_client.clone(),
+        });
+        let task_worker = Arc::new(CollectionTaskWorker::new(
+            db.clone(),
+            Arc::new(DefaultCollectionTaskExecutor::new(task_api)),
+            observer,
+            Some(notifier.clone()),
+            Arc::new(|| false),
+            Arc::new(|| false),
+        ));
+        let offset_store = Arc::new(AiringOffsetAccountStore::open_file(
+            &paths.airing_offsets_path,
+        ));
+        let secret_storage: Arc<dyn SecretStorage> = Arc::new(NoopSecretStorage);
+        let offset_config_store = Arc::new(OffsetSyncConfigStore::new(secret_storage));
+        let storage_factory: Arc<dyn OffsetSyncStorageFactory> =
+            Arc::new(ProxyAwareOffsetSyncFactory {
+                proxy_holder: proxy_holder.clone(),
+            });
+        let mut sync_opts = OffsetSyncManagerOptions::new(
+            offset_store.clone(),
+            offset_config_store.clone(),
+            storage_factory,
+        );
+        sync_opts.runtime = Some(runtime.handle().clone());
+        let offset_sync = OffsetSyncManager::new(sync_opts);
+        let offset_sync_status = offset_sync.snapshot();
+        let update_client = Arc::new(UpdateClient::new(proxy_holder.clone()));
+        let cover_cache = Arc::new(CoverImageCache::new(
+            paths.covers_dir.clone(),
+            db.clone(),
+            proxy_holder.clone(),
+        ));
+        let cover_bus = cx.new(|_| CoverUpdateBus::default());
+        let (shell_tx, _shell_rx) = async_channel::unbounded::<ShellAction>();
+
+        Self {
+            runtime,
+            paths,
+            distribution_kind: DistributionKind::Portable,
+            config: NativeConfig::default(),
+            proxy_holder,
+            diagnostics: Arc::new(AuthDiagnosticsLogger::new(
+                &root.join("local").join("logs"),
+                DEFAULT_APP_VERSION,
+            )),
+            cred_store: Arc::new(NoopCredentialStore),
+            auth_manager,
+            oauth_server,
+            db,
+            bangumi_client,
+            bangumi_public_client,
+            anilist_client,
+            task_worker,
+            synced_collections_cache,
+            collections_memory: HashMap::new(),
+            calendar_memory: None,
+            airing_memory: HashMap::new(),
+            auto_refresh_lifecycle: AutoRefreshLifecycle::new(),
+            auto_refresh_gate: AutoRefreshGate::default(),
+            stale_refresh: StaleRefreshCoordinator::new(),
+            airing_force_window: Arc::new(ForceWindow::default()),
+            episodes_force_window: Arc::new(ForceWindow::default()),
+            offset_store,
+            offset_config_store,
+            offset_sync,
+            update_client,
+            visibility_state,
+            notifier,
+            cover_cache,
+            cover_bus,
+            subject_cover_urls: HashMap::new(),
+            subject_cover_in_flight: HashSet::new(),
+            collection_status_base: HashMap::new(),
+            collection_status_map: HashMap::new(),
+            episode_checked_at: HashMap::new(),
+            last_collections_landed_at: HashMap::new(),
+            shell_tx,
+            signal_tx,
+            keymap: Rc::new(RefCell::new(GpuiKeymap::new())),
+            auth_loading: false,
+            authenticated: false,
+            username: String::new(),
+            session_revision: 0,
+            username_lookup_failed: false,
+            username_lookup_in_flight: false,
+            route: Route::Collections,
+            route_params: RouteParams::default(),
+            nav_stack: Vec::new(),
+            queue_snapshot: Vec::new(),
+            sync_queue_expanded: false,
+            filter_palette_open: false,
+            filter_palette_index: 0,
+            proxy_modal_open: false,
+            fetching_count: 0,
+            active_fetch_labels: Vec::new(),
+            airing_offset_focus_handles: Vec::new(),
+            select_focus_handles: Vec::new(),
+            airing_offsets: AiringOffsets::new(),
+            offset_sync_status,
+            available_update: None,
+            update_dismissed: false,
+            update_checking: false,
+            last_migration_error: None,
+            startup_warning: None,
+            last_recorded_hotkey: None,
+            shortcut_enabled_runtime: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_subject_cover_url_for_test(
+        &mut self,
+        subject_id: u64,
+        url: Option<String>,
+    ) {
+        self.subject_cover_urls.insert(subject_id, url);
+    }
 }
 
 /// 辅助函数：将 `BangumiClient` 异步搜索结果用于测试或页内调用，保持公共类型导出完整。
