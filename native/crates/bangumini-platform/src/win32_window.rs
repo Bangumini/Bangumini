@@ -10,13 +10,17 @@ use bangumini_core::traits::{CoreError, CoreResult};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GetForegroundWindow, GetWindowLongPtrW, GWL_EXSTYLE, GWLP_WNDPROC,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SC_KEYMENU, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_NCDESTROY,
+    CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SC_KEYMENU,
+    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NCDESTROY,
     WM_SYSCOMMAND, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
@@ -321,6 +325,91 @@ pub fn apply_toolwindow_style(hwnd: HWND) -> CoreResult<()> {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
         .map_err(|e| CoreError::Other(format!("SetWindowPos(SWP_FRAMECHANGED) failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// 根据显示器工作区矩形、逻辑客户区尺寸、DPI 缩放与非客户区边框差值，计算居中外框矩形 `(x, y, outer_w, outer_h)`。
+pub fn compute_centered_window_rect(
+    work_area: (i32, i32, i32, i32),
+    logical_width: f32,
+    logical_height: f32,
+    scale_factor: f32,
+    border_offset: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let client_w = (logical_width * scale).round().max(1.0) as i32;
+    let client_h = (logical_height * scale).round().max(1.0) as i32;
+    let outer_w = client_w + border_offset.0.max(0);
+    let outer_h = client_h + border_offset.1.max(0);
+
+    let (work_left, work_top, work_right, work_bottom) = work_area;
+    let work_w = (work_right - work_left).max(0);
+    let work_h = (work_bottom - work_top).max(0);
+    let x = work_left + (work_w - outer_w) / 2;
+    let y = work_top + (work_h - outer_h) / 2;
+    (x, y, outer_w, outer_h)
+}
+
+/// 在窗口仍处于隐藏态时按指定逻辑尺寸与 DPI 缩放将其居中定位到所在显示器工作区（不激活、不显窗）。
+#[cfg(windows)]
+pub fn apply_centered_logical_bounds(
+    hwnd: HWND,
+    logical_width: f32,
+    logical_height: f32,
+    scale_factor: f32,
+) -> CoreResult<()> {
+    if hwnd.is_invalid() {
+        return Err(CoreError::Validation("invalid HWND".to_string()));
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return Err(CoreError::Other(
+                "MonitorFromWindow returned invalid monitor".to_string(),
+            ));
+        }
+        let mut monitor_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
+            return Err(CoreError::Other("GetMonitorInfoW failed".to_string()));
+        }
+
+        let mut window_rect = RECT::default();
+        GetWindowRect(hwnd, &mut window_rect)
+            .map_err(|e| CoreError::Other(format!("GetWindowRect failed: {e}")))?;
+        let mut client_rect = RECT::default();
+        GetClientRect(hwnd, &mut client_rect)
+            .map_err(|e| CoreError::Other(format!("GetClientRect failed: {e}")))?;
+
+        let border_w = (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left);
+        let border_h =
+            (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top);
+        let work = monitor_info.rcWork;
+        let (x, y, outer_w, outer_h) = compute_centered_window_rect(
+            (work.left, work.top, work.right, work.bottom),
+            logical_width,
+            logical_height,
+            scale_factor,
+            (border_w, border_h),
+        );
+
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            outer_w,
+            outer_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .map_err(|e| CoreError::Other(format!("SetWindowPos(centered_bounds) failed: {e}")))?;
     }
     Ok(())
 }
@@ -671,5 +760,30 @@ mod tests {
         let win32 = Win32WindowHandle::new(NonZeroIsize::new(0x1234).unwrap());
         let hwnd = hwnd_from_raw(RawWindowHandle::Win32(win32)).unwrap();
         assert_eq!(hwnd_as_isize(hwnd), 0x1234);
+    }
+
+    #[test]
+    fn compute_centered_window_rect_scales_and_accounts_for_borders() {
+        // 150% DPI on 2560x1368 work area with (22, 11) non-client border offset
+        let (x, y, w, h) =
+            compute_centered_window_rect((0, 0, 2560, 1368), 960.0, 640.0, 1.5, (22, 11));
+        assert_eq!((w, h), (1440 + 22, 960 + 11));
+        assert_eq!(x, (2560 - 1462) / 2);
+        assert_eq!(y, (1368 - 971) / 2);
+
+        // 100% DPI with negative monitor origin and zero border offset
+        let (x2, y2, w2, h2) =
+            compute_centered_window_rect((-1920, 0, 0, 1040), 960.0, 640.0, 1.0, (0, 0));
+        assert_eq!((x2, y2, w2, h2), (-1920 + 480, 200, 960, 640));
+
+        // Non-positive or non-finite scale factor falls back to 1.0
+        assert_eq!(
+            compute_centered_window_rect((0, 0, 1920, 1080), 960.0, 640.0, 0.0, (0, 0)),
+            (480, 220, 960, 640)
+        );
+        assert_eq!(
+            compute_centered_window_rect((0, 0, 1920, 1080), 960.0, 640.0, f32::NAN, (0, 0)),
+            (480, 220, 960, 640)
+        );
     }
 }

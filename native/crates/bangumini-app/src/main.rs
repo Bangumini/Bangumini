@@ -15,8 +15,8 @@ use bangumini_platform::hotkey::{
 use bangumini_platform::hotkey_recorder;
 use bangumini_platform::tray::{TrayController, TrayEvent};
 use bangumini_platform::win32_window::{
-    FocusLossAction, WindowVisibilityState, apply_toolwindow_style, hide_window,
-    hwnd_as_isize, hwnd_from_handle, hwnd_from_isize, install_alt_space_blocker,
+    FocusLossAction, WindowVisibilityState, apply_centered_logical_bounds, apply_toolwindow_style,
+    hide_window, hwnd_as_isize, hwnd_from_handle, hwnd_from_isize, install_alt_space_blocker,
     is_window_visible, set_always_on_top, show_window, toggle_window,
 };
 use bangumini_ui::app_state::{AppSignalBridge, ShellAction};
@@ -167,6 +167,12 @@ fn main() {
                     vis_for_open.attach_hwnd(hwnd);
                     let _ = apply_toolwindow_style(hwnd);
                     let _ = install_alt_space_blocker(hwnd);
+                    let _ = apply_centered_logical_bounds(
+                        hwnd,
+                        WINDOW_WIDTH.as_f32(),
+                        WINDOW_HEIGHT.as_f32(),
+                        window.scale_factor(),
+                    );
 
                     let vis_deferred = vis_for_open.clone();
                     let bridge_deferred = bridge_for_open.clone();
