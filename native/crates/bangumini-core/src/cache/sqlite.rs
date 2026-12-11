@@ -64,17 +64,30 @@ pub fn is_useful_image_url(url: Option<&str>) -> bool {
     !placeholder_image_re().is_match(&normalized)
 }
 
-/// 按 `small -> common -> medium -> large -> grid` 顺序挑选首个有效封面 URL。
+fn first_useful_image_url<'a>(urls: [&'a str; 5]) -> Option<&'a str> {
+    urls.into_iter().find(|u| is_useful_image_url(Some(u)))
+}
+
+/// 按 `small -> common -> medium -> large -> grid` 顺序挑选首个有效封面 URL（列表缩略图用）。
 pub fn get_preferred_subject_cover_url(images: &BangumiImage) -> Option<&str> {
-    [
+    first_useful_image_url([
         images.small.as_str(),
         images.common.as_str(),
         images.medium.as_str(),
         images.large.as_str(),
         images.grid.as_str(),
-    ]
-    .into_iter()
-    .find(|u| is_useful_image_url(Some(u)))
+    ])
+}
+
+/// 按 `large -> common -> medium -> small -> grid` 顺序挑选首个高分辨率有效封面 URL（详情页用）。
+pub fn get_large_subject_cover_url(images: &BangumiImage) -> Option<&str> {
+    first_useful_image_url([
+        images.large.as_str(),
+        images.common.as_str(),
+        images.medium.as_str(),
+        images.small.as_str(),
+        images.grid.as_str(),
+    ])
 }
 
 fn merge_image_url(current: &str, incoming: &str) -> String {
@@ -1531,4 +1544,74 @@ fn touch_cache_keys(conn: &Connection, keys: &[String], now_ms: i64) -> CoreResu
     conn.execute(&sql, params_from_iter(params_vec))
         .map_err(map_sqlite_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_subject_cover_url_prefers_largest_valid_and_keeps_thumbnail_helper_small_first() {
+        let full = BangumiImage {
+            large: "https://lain.bgm.tv/pic/cover/l/aa/bb/1.jpg".into(),
+            common: "https://lain.bgm.tv/pic/cover/c/aa/bb/1.jpg".into(),
+            medium: "https://lain.bgm.tv/pic/cover/m/aa/bb/1.jpg".into(),
+            small: "https://lain.bgm.tv/pic/cover/s/aa/bb/1.jpg".into(),
+            grid: "https://lain.bgm.tv/pic/cover/g/aa/bb/1.jpg".into(),
+        };
+        assert_eq!(
+            get_large_subject_cover_url(&full),
+            Some("https://lain.bgm.tv/pic/cover/l/aa/bb/1.jpg")
+        );
+        assert_eq!(
+            get_preferred_subject_cover_url(&full),
+            Some("https://lain.bgm.tv/pic/cover/s/aa/bb/1.jpg")
+        );
+
+        let fallback_common = BangumiImage {
+            large: "https://lain.bgm.tv/img/no_image_subject.png".into(),
+            common: "https://lain.bgm.tv/pic/cover/c/aa/bb/2.jpg".into(),
+            medium: "https://lain.bgm.tv/pic/cover/m/aa/bb/2.jpg".into(),
+            small: "https://lain.bgm.tv/pic/cover/s/aa/bb/2.jpg".into(),
+            grid: "https://lain.bgm.tv/pic/cover/g/aa/bb/2.jpg".into(),
+        };
+        assert_eq!(
+            get_large_subject_cover_url(&fallback_common),
+            Some("https://lain.bgm.tv/pic/cover/c/aa/bb/2.jpg")
+        );
+
+        let fallback_medium = BangumiImage {
+            large: String::new(),
+            common: "https://lain.bgm.tv/pic/cover/default.jpg".into(),
+            medium: "https://lain.bgm.tv/pic/cover/m/aa/bb/3.jpg".into(),
+            small: "https://lain.bgm.tv/pic/cover/s/aa/bb/3.jpg".into(),
+            grid: "https://lain.bgm.tv/pic/cover/g/aa/bb/3.jpg".into(),
+        };
+        assert_eq!(
+            get_large_subject_cover_url(&fallback_medium),
+            Some("https://lain.bgm.tv/pic/cover/m/aa/bb/3.jpg")
+        );
+
+        let fallback_small = BangumiImage {
+            small: "https://lain.bgm.tv/pic/cover/s/aa/bb/4.jpg".into(),
+            grid: "https://lain.bgm.tv/pic/cover/g/aa/bb/4.jpg".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_large_subject_cover_url(&fallback_small),
+            Some("https://lain.bgm.tv/pic/cover/s/aa/bb/4.jpg")
+        );
+
+        let fallback_grid = BangumiImage {
+            grid: "https://lain.bgm.tv/pic/cover/g/aa/bb/5.jpg".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_large_subject_cover_url(&fallback_grid),
+            Some("https://lain.bgm.tv/pic/cover/g/aa/bb/5.jpg")
+        );
+
+        let empty = BangumiImage::default();
+        assert_eq!(get_large_subject_cover_url(&empty), None);
+    }
 }

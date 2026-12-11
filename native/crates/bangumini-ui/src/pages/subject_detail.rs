@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bangumini_core::api::{BangumiApiError, BangumiClient};
 use bangumini_core::cache::{
     CollectionPatch, SqliteCache, apply_collection_patch, current_time_ms,
-    get_preferred_subject_cover_url,
+    get_large_subject_cover_url, is_useful_image_url,
 };
 use bangumini_core::domain::airing_offset::apply_subject_airing_offset;
 use bangumini_core::domain::cross_season::get_cross_season_episode_offset;
@@ -37,13 +37,15 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, label::Label, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window,
-    div, point, px, transparent_black,
+    AnyElement, App, AppContext, Context, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, point, px,
+    transparent_black,
 };
 
 use crate::app_state::{AppState, Route};
 use crate::components::{AiringOffsetControl, CachedImage};
+use crate::image_cache::CoverState;
 use crate::keymap::{
     GpuiShortcutBinding, KeyPhase, PRIORITY_PAGE, ShortcutOptions, ShortcutRegistrationHandle,
     ShortcutSpec,
@@ -535,11 +537,7 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
         .as_ref()
         .and_then(|e| e.value.clone());
     let baseline_revision = live_col_at_start.as_ref().map_or(0, |e| e.revision);
-    let need_subject = subject_slot.needs_refresh
-        || data
-            .subject
-            .as_ref()
-            .is_none_or(|s| s.summary.trim().is_empty());
+    let need_subject = subject_needs_refresh(subject_slot.needs_refresh, data.subject.as_ref());
     let need_collection =
         username.is_some() && (collection_slot.needs_refresh || data.collection.is_none());
     let need_episodes = episodes_slot.needs_refresh;
@@ -889,6 +887,127 @@ struct ConfirmDialogState {
     action: ConfirmAction,
 }
 
+fn subject_needs_refresh(slot_needs_refresh: bool, subject: Option<&Subject>) -> bool {
+    slot_needs_refresh
+        || subject.is_none_or(|s| {
+            s.summary.trim().is_empty() || !is_useful_image_url(Some(&s.images.large))
+        })
+}
+
+const DETAIL_COVER_MAX_W: f32 = 240.0;
+const DETAIL_COVER_MAX_H: f32 = 328.0;
+
+fn detail_cover_fit_size(image: &RenderImage) -> (f32, f32) {
+    let raw = image.size(0);
+    let nat_w = raw.width.0 as f32;
+    let nat_h = raw.height.0 as f32;
+    if nat_w <= 0.0 || nat_h <= 0.0 {
+        return (DETAIL_COVER_MAX_W, DETAIL_COVER_MAX_H);
+    }
+    let scale = (DETAIL_COVER_MAX_W / nat_w).min(DETAIL_COVER_MAX_H / nat_h);
+    ((nat_w * scale).round(), (nat_h * scale).round())
+}
+
+fn render_detail_cover(cover_url: &str, app_state: &Entity<AppState>, cx: &mut App) -> AnyElement {
+    let (cached_state, has_in_flight) = {
+        let state = app_state.read(cx);
+        (
+            state.cover_cache().get_cached(cover_url),
+            state.cover_cache().has_in_flight(cover_url),
+        )
+    };
+
+    let inner = match cached_state {
+        CoverState::Ready(image) => {
+            let (fit_w, fit_h) = detail_cover_fit_size(&image);
+            img(image)
+                .w(px(fit_w))
+                .h(px(fit_h))
+                .max_w(px(DETAIL_COVER_MAX_W))
+                .max_h(px(DETAIL_COVER_MAX_H))
+                .object_fit(ObjectFit::Contain)
+                .rounded(RADIUS_CARD)
+                .into_any_element()
+        }
+        CoverState::Loading => {
+            if !has_in_flight {
+                let url = cover_url.to_string();
+                let weak = app_state.downgrade();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        s.ensure_cover_loaded(&url, cx);
+                    });
+                });
+            }
+            CachedImage::placeholder(
+                px(DETAIL_COVER_MAX_W),
+                px(DETAIL_COVER_MAX_H),
+                RADIUS_CARD,
+            )
+        }
+        CoverState::Failed => CachedImage::placeholder(
+            px(DETAIL_COVER_MAX_W),
+            px(DETAIL_COVER_MAX_H),
+            RADIUS_CARD,
+        ),
+    };
+
+    div()
+        .self_center()
+        .rounded(RADIUS_CARD)
+        .border_1()
+        .border_color(RaycastTokens::line())
+        .overflow_hidden()
+        .child(inner)
+        .into_any_element()
+}
+
+fn copyable_text(
+    id: impl Into<ElementId>,
+    display_text: impl Into<SharedString>,
+    base_color: Hsla,
+    copy_value: String,
+    cx: &mut Context<SubjectDetailPage>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(4.0))
+        .text_xs()
+        .text_color(base_color)
+        .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            cx.stop_propagation();
+            this.copy_text(&copy_value, "已复制内容", cx);
+        }))
+        .child(display_text.into())
+        .into_any_element()
+}
+
+fn sync_detail_shortcut_route_state<H: Clone + 'static>(
+    route: &Route,
+    shortcut_handle: &mut ShortcutRegistrationHandle<H>,
+) -> bool {
+    if !matches!(route, Route::SubjectDetail(_)) {
+        shortcut_handle.unregister();
+        return false;
+    }
+    true
+}
+
+fn copy_title_shortcut_spec(palette_open: bool, is_dirty: bool) -> ShortcutSpec {
+    ShortcutSpec::key("Enter")
+        .with_alt(false)
+        .with_shift(false)
+        .stop_propagation(true)
+        .when(move |ctx| {
+            !ctx.is_held
+                && (ctx.mod_pressed || !ctx.is_input)
+                && !palette_open
+                && !is_dirty
+        })
+}
+
 fn key_badge(key: &'static str, label: &'static str) -> AnyElement {
     h_flex()
         .items_center()
@@ -946,8 +1065,25 @@ impl SubjectDetailPage {
 
         let live_for_obs = live_collection.clone();
         cx.observe(&app_state, move |this, state_ent, cx| {
+            if !sync_detail_shortcut_route_state(
+                state_ent.read(cx).route(),
+                &mut this.shortcut_handle,
+            ) {
+                return;
+            }
             this.sync_live_collection_from_app_state(&state_ent, &live_for_obs, cx);
             cx.notify();
+        })
+        .detach();
+
+        let cover_bus = app_state.read(cx).cover_bus().clone();
+        cx.observe(&cover_bus, |this, bus, cx| {
+            if let Some(ref sub) = this.detail_data.subject
+                && let Some(url) = get_large_subject_cover_url(&sub.images)
+                && bus.read(cx).has_url(url)
+            {
+                cx.notify();
+            }
         })
         .detach();
 
@@ -1517,11 +1653,7 @@ impl SubjectDetailPage {
 
         let w_copy = self_weak.clone();
         bindings.push(GpuiShortcutBinding::new(
-            ShortcutSpec::key("Enter")
-                .stop_propagation(true)
-                .when(move |ctx| {
-                    (ctx.mod_pressed || !ctx.is_input) && !palette_open && !is_dirty
-                }),
+            copy_title_shortcut_spec(palette_open, is_dirty),
             Rc::new(move |_, _, cx| {
                 let _ = w_copy.update(cx, |this, cx| {
                     this.copy_title_and_hide(subject_id, cx);
@@ -1658,11 +1790,15 @@ impl SubjectDetailPage {
             ),
         ]);
 
+        let (dock_expanded, proxy_open) = {
+            let state = self.app_state.read(cx);
+            (state.is_sync_queue_expanded(), state.is_proxy_modal_open())
+        };
         self.shortcut_handle.sync(
             bindings,
             ShortcutOptions {
-                enabled: true,
-                phase: KeyPhase::Capture,
+                enabled: !dock_expanded && !proxy_open,
+                phase: KeyPhase::Bubble,
                 priority: PRIORITY_PAGE,
             },
         );
@@ -1837,20 +1973,13 @@ impl Render for SubjectDetailPage {
                 let mut title_section = v_flex().gap_2();
                 if has_orig {
                     let orig_name = sub.name.clone();
-                    title_section = title_section.child(
-                        div()
-                            .id("subject-detail-orig-title")
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                cx.stop_propagation();
-                                this.copy_text(&orig_name, "已复制内容", cx);
-                            }))
-                            .child(
-                                Label::new(sub.name.clone())
-                                    .text_xs()
-                                    .text_color(RaycastTokens::fg_tertiary()),
-                            ),
-                    );
+                    title_section = title_section.child(copyable_text(
+                        "subject-detail-orig-title",
+                        orig_name.clone(),
+                        RaycastTokens::fg_tertiary(),
+                        orig_name,
+                        cx,
+                    ));
                 }
                 if !tags.is_empty() {
                     let mut tag_row = h_flex().flex_wrap().gap_1p5();
@@ -1866,16 +1995,18 @@ impl Render for SubjectDetailPage {
                                 .border_1()
                                 .border_color(RaycastTokens::line())
                                 .cursor_pointer()
-                                .hover(|s| s.border_color(RaycastTokens::line_strong()))
+                                .text_xs()
+                                .text_color(RaycastTokens::fg_secondary())
+                                .hover(|s| {
+                                    s.text_color(RaycastTokens::accent())
+                                        .bg(RaycastTokens::hover())
+                                        .border_color(RaycastTokens::line_strong())
+                                })
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     cx.stop_propagation();
                                     this.copy_text(&tag_name, "已复制内容", cx);
                                 }))
-                                .child(
-                                    Label::new(format!("{} ({})", tag.name, tag.count))
-                                        .text_xs()
-                                        .text_color(RaycastTokens::fg_secondary()),
-                                ),
+                                .child(SharedString::from(format!("{} ({})", tag.name, tag.count))),
                         );
                     }
                     title_section = title_section.child(tag_row);
@@ -1904,21 +2035,13 @@ impl Render for SubjectDetailPage {
                             );
                         }
                         SummaryBlock::Paragraph(text) => {
-                            let text_copy = text.clone();
-                            blocks_col = blocks_col.child(
-                                div()
-                                    .id(("subject-summary-para", idx))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text(&text_copy, "已复制内容", cx);
-                                    }))
-                                    .child(
-                                        Label::new(text)
-                                            .text_xs()
-                                            .text_color(RaycastTokens::fg_secondary()),
-                                    ),
-                            );
+                            blocks_col = blocks_col.child(copyable_text(
+                                ("subject-summary-para", idx),
+                                text.clone(),
+                                RaycastTokens::fg_secondary(),
+                                text,
+                                cx,
+                            ));
                         }
                     }
                 }
@@ -1960,20 +2083,13 @@ impl Render for SubjectDetailPage {
                             );
                         }
                         let copy_name = name.clone();
-                        row = row.child(
-                            div()
-                                .id(("staff-name", r_idx * 1000 + n_idx))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(&copy_name, "已复制内容", cx);
-                                }))
-                                .child(
-                                    Label::new(name.clone())
-                                        .text_xs()
-                                        .text_color(RaycastTokens::fg_secondary()),
-                                ),
-                        );
+                        row = row.child(copyable_text(
+                            ("staff-name", r_idx * 1000 + n_idx),
+                            copy_name.clone(),
+                            RaycastTokens::fg_secondary(),
+                            copy_name,
+                            cx,
+                        ));
                     }
                     staff_list = staff_list.child(row);
                 }
@@ -2039,18 +2155,13 @@ impl Render for SubjectDetailPage {
                             copy_title.clone()
                         };
                         let mut line = h_flex().flex_wrap().items_center().gap_1().child(
-                            div()
-                                .id(("song-rel", g_idx * 10000 + s_idx))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(&copy_title, "已复制内容", cx);
-                                }))
-                                .child(
-                                    Label::new(display)
-                                        .text_xs()
-                                        .text_color(RaycastTokens::fg_secondary()),
-                                ),
+                            copyable_text(
+                                ("song-rel", g_idx * 10000 + s_idx),
+                                display,
+                                RaycastTokens::fg_secondary(),
+                                copy_title,
+                                cx,
+                            ),
                         );
                         if let Some(Some(artist)) = self.detail_data.artist_map.get(&rel.id) {
                             line = line.child(
@@ -2104,6 +2215,13 @@ impl Render for SubjectDetailPage {
                                 div()
                                     .id(("other-rel", r_idx))
                                     .cursor_pointer()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(RaycastTokens::fg_secondary())
+                                    .hover(|s| {
+                                        s.text_color(RaycastTokens::accent())
+                                            .bg(RaycastTokens::hover())
+                                    })
                                     .on_click(move |_, _window, cx| {
                                         cx.stop_propagation();
                                         if target_id > 0 {
@@ -2112,11 +2230,7 @@ impl Render for SubjectDetailPage {
                                             });
                                         }
                                     })
-                                    .child(
-                                        Label::new(title)
-                                            .text_xs()
-                                            .text_color(RaycastTokens::fg_secondary()),
-                                    ),
+                                    .child(SharedString::from(title)),
                             ),
                     );
                 }
@@ -2139,20 +2253,13 @@ impl Render for SubjectDetailPage {
             let mut char_list = v_flex().gap_1p5();
             for (c_idx, ch) in self.detail_data.characters.iter().enumerate() {
                 let ch_name = ch.name.clone();
-                let mut row = h_flex().flex_wrap().items_center().gap_1().child(
-                    div()
-                        .id(("char-name", c_idx))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            cx.stop_propagation();
-                            this.copy_text(&ch_name, "已复制内容", cx);
-                        }))
-                        .child(
-                            Label::new(ch.name.clone())
-                                .text_xs()
-                                .text_color(RaycastTokens::fg()),
-                        ),
-                );
+                let mut row = h_flex().flex_wrap().items_center().gap_1().child(copyable_text(
+                    ("char-name", c_idx),
+                    ch_name.clone(),
+                    RaycastTokens::fg(),
+                    ch_name,
+                    cx,
+                ));
                 if !ch.actors.is_empty() {
                     row = row.child(
                         Label::new(" CV: ")
@@ -2168,20 +2275,13 @@ impl Render for SubjectDetailPage {
                             );
                         }
                         let actor_name = actor.name.clone();
-                        row = row.child(
-                            div()
-                                .id(("actor-name", c_idx * 100 + a_idx))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(&actor_name, "已复制内容", cx);
-                                }))
-                                .child(
-                                    Label::new(actor.name.clone())
-                                        .text_xs()
-                                        .text_color(RaycastTokens::fg_tertiary()),
-                                ),
-                        );
+                        row = row.child(copyable_text(
+                            ("actor-name", c_idx * 100 + a_idx),
+                            actor_name.clone(),
+                            RaycastTokens::fg_tertiary(),
+                            actor_name,
+                            cx,
+                        ));
                     }
                 }
                 char_list = char_list.child(row);
@@ -2218,21 +2318,9 @@ impl Render for SubjectDetailPage {
         let mut right_content = v_flex().p_5().gap_4();
 
         if let Some(ref sub) = subject
-            && let Some(cover_url) = get_preferred_subject_cover_url(&sub.images)
+            && let Some(cover_url) = get_large_subject_cover_url(&sub.images)
         {
-            right_content = right_content.child(
-                div()
-                    .self_center()
-                    .rounded(RADIUS_CARD)
-                    .border_1()
-                    .border_color(RaycastTokens::line())
-                    .overflow_hidden()
-                    .child(
-                        CachedImage::new(cover_url, px(216.0), px(304.0))
-                            .rounded(RADIUS_CARD)
-                            .render_with_cache(&self.app_state, cx),
-                    ),
-            );
+            right_content = right_content.child(render_detail_cover(cover_url, &self.app_state, cx));
         }
 
         let score_text = subject
@@ -2256,19 +2344,22 @@ impl Render for SubjectDetailPage {
             .child(
                 div()
                     .id("subject-detail-score")
-                    .when(score_text.is_some(), |d| d.cursor_pointer())
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        if let Some(ref sc) = score_text {
-                            this.copy_text(sc, "已复制内容", cx);
-                        }
-                    }))
-                    .child(
-                        Label::new(score_display)
-                            .text_xl()
-                            .font_semibold()
-                            .text_color(RaycastTokens::star()),
-                    ),
+                    .rounded(px(4.0))
+                    .text_xl()
+                    .font_semibold()
+                    .text_color(RaycastTokens::star())
+                    .when_some(score_text, |d, sc| {
+                        d.cursor_pointer()
+                            .hover(|s| {
+                                s.text_color(RaycastTokens::accent())
+                                    .bg(RaycastTokens::hover())
+                            })
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.copy_text(&sc, "已复制内容", cx);
+                            }))
+                    })
+                    .child(SharedString::from(score_display)),
             );
         if let Some(rank) = rank_val {
             rating_row = rating_row.child(
@@ -2297,20 +2388,13 @@ impl Render for SubjectDetailPage {
                     .text_xs()
                     .text_color(RaycastTokens::fg_tertiary()),
                 )
-                .child(
-                    div()
-                        .id("subject-detail-date")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            cx.stop_propagation();
-                            this.copy_text(&date_copy, "已复制内容", cx);
-                        }))
-                        .child(
-                            Label::new(sub.date.clone())
-                                .text_xs()
-                                .text_color(RaycastTokens::fg_secondary()),
-                        ),
-                );
+                .child(copyable_text(
+                    "subject-detail-date",
+                    date_copy.clone(),
+                    RaycastTokens::fg_secondary(),
+                    date_copy,
+                    cx,
+                ));
             if let Some(wd) = orig_wd {
                 date_row = date_row.child(
                     Label::new(format!("({wd})"))
@@ -3490,5 +3574,237 @@ mod tests {
                 SummaryBlock::Paragraph("Original text".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_subject_without_large_image_still_triggers_refresh() {
+        let mut no_large_sub = make_subject(1, "缺大图缓存");
+        no_large_sub.images.small = "https://lain.bgm.tv/pic/cover/s/1.jpg".into();
+        let deps_missing_large =
+            MockDetailDeps::new(no_large_sub, make_collection(2, CollectionType::Doing));
+        *deps_missing_large.within_fresh.lock().unwrap() = true;
+
+        let (_init, settled) =
+            load_subject_detail_data(1, Some("fixture".into()), deps_missing_large.clone()).await;
+        let task = tokio::spawn(settled);
+        tokio::task::yield_now().await;
+        assert!(
+            deps_missing_large
+                .pending_subject
+                .lock()
+                .unwrap()
+                .contains_key(&("subject".into(), 1)),
+            "fresh cache without useful large cover must still refresh subject"
+        );
+        respond(
+            &deps_missing_large.pending_subject,
+            "subject",
+            1,
+            Ok(make_subject(1, "已升级大图")),
+        )
+        .await;
+        let _ = task.await.unwrap();
+
+        let mut with_large_sub = make_subject(1, "有大图缓存");
+        with_large_sub.images.large = "https://lain.bgm.tv/pic/cover/l/1.jpg".into();
+        let deps_with_large =
+            MockDetailDeps::new(with_large_sub, make_collection(2, CollectionType::Doing));
+        *deps_with_large.within_fresh.lock().unwrap() = true;
+
+        let (_init2, settled2) =
+            load_subject_detail_data(1, Some("fixture".into()), deps_with_large.clone()).await;
+        let snap2 = settled2.await;
+        assert!(
+            !deps_with_large
+                .started_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, id)| kind == "subject" && *id == 1),
+            "fresh cache with summary and useful large cover should not re-fetch subject"
+        );
+        assert_eq!(snap2.data.subject.as_ref().unwrap().name_cn, "有大图缓存");
+    }
+
+    #[test]
+    fn subject_detail_unregisters_shortcuts_on_leaving_route_and_does_not_preempt_dock_esc() {
+        use std::cell::{Cell, RefCell};
+
+        use bangumini_core::models::CollectionType;
+
+        use crate::keymap::{PRIORITY_SYNC_QUEUE_DOCK, ShortcutBinding, ShortcutRegistry};
+
+        type TestHandler = Rc<dyn Fn(&crate::keymap::ShortcutContext)>;
+        let reg = Rc::new(RefCell::new(ShortcutRegistry::<TestHandler>::new()));
+
+        let detail_enter_hits = Rc::new(Cell::new(0usize));
+        let detail_esc_hits = Rc::new(Cell::new(0usize));
+        let list_enter_hits = Rc::new(Cell::new(0usize));
+        let dock_esc_hits = Rc::new(Cell::new(0usize));
+
+        let mut detail_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let enter_hits = detail_enter_hits.clone();
+            let esc_hits = detail_esc_hits.clone();
+            detail_handle.sync(
+                vec![
+                    ShortcutBinding::new(
+                        copy_title_shortcut_spec(false, false),
+                        Rc::new(move |_| enter_hits.set(enter_hits.get() + 1)),
+                    ),
+                    ShortcutBinding::new(
+                        ShortcutSpec::keys(["Backspace", "Escape"])
+                            .stop_propagation(true)
+                            .when(|ctx| !ctx.is_input),
+                        Rc::new(move |_| esc_hits.set(esc_hits.get() + 1)),
+                    ),
+                ],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_PAGE,
+                },
+            );
+        }
+
+        let mut dock_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let hits = dock_esc_hits.clone();
+            dock_handle.sync(
+                vec![ShortcutBinding::new(
+                    ShortcutSpec::key("Escape").stop_propagation(true),
+                    Rc::new(move |_| hits.set(hits.get() + 1)),
+                )],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_SYNC_QUEUE_DOCK,
+                },
+            );
+        }
+
+        let mut list_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let hits = list_enter_hits.clone();
+            list_handle.sync(
+                vec![ShortcutBinding::new(
+                    ShortcutSpec::key("Enter")
+                        .with_mod(false)
+                        .stop_propagation(true)
+                        .when(|ctx| !ctx.is_held),
+                    Rc::new(move |_| hits.set(hits.get() + 1)),
+                )],
+                ShortcutOptions {
+                    enabled: false,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_PAGE,
+                },
+            );
+        }
+
+        // While on Route::SubjectDetail, SyncQueueDock Esc (Bubble, priority 30) runs before Detail Esc (Bubble, priority 10).
+        let esc_ctx = crate::keymap::ShortcutContext {
+            key: "Escape".into(),
+            ..Default::default()
+        };
+        let cap = reg.borrow().dispatch_with(&esc_ctx, KeyPhase::Capture, |c, h| h(c));
+        assert!(!cap.handled);
+        reg.borrow().dispatch_with(&esc_ctx, KeyPhase::Bubble, |c, h| h(c));
+        assert_eq!(dock_esc_hits.get(), 1);
+        assert_eq!(detail_esc_hits.get(), 0);
+
+        // Staying on SubjectDetail keeps shortcuts active.
+        assert!(sync_detail_shortcut_route_state(
+            &Route::SubjectDetail(123),
+            &mut detail_handle
+        ));
+        assert_eq!(reg.borrow().active_count(Some(KeyPhase::Bubble)), 2);
+
+        // Leaving SubjectDetail for Collections unregisters detail shortcuts immediately.
+        assert!(!sync_detail_shortcut_route_state(
+            &Route::Collections,
+            &mut detail_handle
+        ));
+        assert_eq!(reg.borrow().active_count(Some(KeyPhase::Bubble)), 1);
+
+        // Re-enable Collections list Enter and press Enter: detail copy-title must NOT fire.
+        {
+            let hits = list_enter_hits.clone();
+            list_handle.sync(
+                vec![ShortcutBinding::new(
+                    ShortcutSpec::key("Enter")
+                        .with_mod(false)
+                        .stop_propagation(true)
+                        .when(|ctx| !ctx.is_held),
+                    Rc::new(move |_| hits.set(hits.get() + 1)),
+                )],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_PAGE,
+                },
+            );
+        }
+        let enter_ctx = crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            ..Default::default()
+        };
+        reg.borrow().dispatch_with(&enter_ctx, KeyPhase::Bubble, |c, h| h(c));
+        assert_eq!(detail_enter_hits.get(), 0);
+        assert_eq!(list_enter_hits.get(), 1);
+        let _ = CollectionType::Doing;
+    }
+
+    #[test]
+    fn subject_detail_enter_copy_title_ignores_held_alt_and_shift() {
+        let spec = copy_title_shortcut_spec(false, false);
+
+        assert!(spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            ..Default::default()
+        }));
+        assert!(spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            mod_pressed: true,
+            ctrl: true,
+            is_input: true,
+            ..Default::default()
+        }));
+
+        // Held Enter repeat must be ignored both with and without Ctrl/Cmd.
+        assert!(!spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            is_held: true,
+            ..Default::default()
+        }));
+        assert!(!spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            is_held: true,
+            mod_pressed: true,
+            ctrl: true,
+            ..Default::default()
+        }));
+
+        // Alt+Enter and Shift+Enter must not match.
+        assert!(!spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            alt: true,
+            ..Default::default()
+        }));
+        assert!(!spec.matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            shift: true,
+            ..Default::default()
+        }));
+
+        // Palette open or dirty progress suppresses copy-title Enter.
+        assert!(!copy_title_shortcut_spec(true, false).matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            ..Default::default()
+        }));
+        assert!(!copy_title_shortcut_spec(false, true).matches(&crate::keymap::ShortcutContext {
+            key: "Enter".into(),
+            ..Default::default()
+        }));
     }
 }
