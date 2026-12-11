@@ -152,21 +152,6 @@ pub fn to_airing_observation_map(
     map
 }
 
-fn merge_known_airing_records(
-    known: &mut HashMap<u64, AiringCacheRecord>,
-    incoming: &HashMap<u64, AiringCacheRecord>,
-) {
-    for (&subject_id, record) in incoming {
-        let replace = match known.get(&subject_id) {
-            None => true,
-            Some(prev) => record.fetched_at() >= prev.fetched_at(),
-        };
-        if replace {
-            known.insert(subject_id, record.clone());
-        }
-    }
-}
-
 fn derive_airing_maps(
     episode_list_map: &HashMap<u64, Vec<Episode>>,
     observation_map: &HashMap<u64, AiringObservation>,
@@ -412,6 +397,91 @@ pub fn filter_collections_by_keyword(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct CachedSubjectKeywords {
+    name_cn: String,
+    name: String,
+    lowercased_keywords: Vec<String>,
+}
+
+type SubjectKeywordCache = HashMap<u64, CachedSubjectKeywords>;
+
+fn subject_matches_keyword(
+    subject: &Subject,
+    lower_query: &str,
+    cache: &mut SubjectKeywordCache,
+) -> bool {
+    if subject.name_cn.to_lowercase().contains(lower_query)
+        || subject.name.to_lowercase().contains(lower_query)
+    {
+        return true;
+    }
+    let needs_rebuild = cache
+        .get(&subject.id)
+        .is_none_or(|entry| entry.name_cn != subject.name_cn || entry.name != subject.name);
+    if needs_rebuild {
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        let lowercased_keywords = build_subject_keywords(
+            (!subject.name_cn.is_empty()).then_some(subject.name_cn.as_str()),
+            (!subject.name.is_empty()).then_some(subject.name.as_str()),
+        )
+        .into_iter()
+        .map(|k| k.to_lowercase())
+        .collect();
+        cache.insert(
+            subject.id,
+            CachedSubjectKeywords {
+                name_cn: subject.name_cn.clone(),
+                name: subject.name.clone(),
+                lowercased_keywords,
+            },
+        );
+    }
+    cache
+        .get(&subject.id)
+        .is_some_and(|entry| entry.lowercased_keywords.iter().any(|k| k.contains(lower_query)))
+}
+
+fn paginate_sorted_collections(
+    visible_sorted: &[SortedCollection],
+    filter_text: &str,
+    page: usize,
+    keyword_cache: &mut SubjectKeywordCache,
+) -> (Vec<SortedCollection>, usize, usize, usize) {
+    if filter_text.is_empty() {
+        let total_items = visible_sorted.len();
+        let total_pages = total_items.div_ceil(LIMIT).max(1);
+        let clamped_page = page.clamp(1, total_pages);
+        let start = (clamped_page - 1) * LIMIT;
+        let end = (start + LIMIT).min(total_items);
+        let paged = if start < total_items {
+            visible_sorted[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        return (paged, clamped_page, total_pages, total_items);
+    }
+
+    let lower = filter_text.to_lowercase();
+    let filtered_refs: Vec<&SortedCollection> = visible_sorted
+        .iter()
+        .filter(|item| subject_matches_keyword(&item.collection.subject, &lower, keyword_cache))
+        .collect();
+    let total_items = filtered_refs.len();
+    let total_pages = total_items.div_ceil(LIMIT).max(1);
+    let clamped_page = page.clamp(1, total_pages);
+    let start = (clamped_page - 1) * LIMIT;
+    let end = (start + LIMIT).min(total_items);
+    let paged = if start < total_items {
+        filtered_refs[start..end].iter().copied().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    (paged, clamped_page, total_pages, total_items)
+}
+
 /// 纯 Rust 收藏展示协调模型（统一管理已知排期复用、首屏快照冻结、并发防回退与本地重投影）。
 #[derive(Debug, Default)]
 pub struct CollectionsProjectionModel {
@@ -421,6 +491,9 @@ pub struct CollectionsProjectionModel {
     pub committed: Option<CommittedCollectionsState>,
     pub local_overrides: HashMap<u64, Option<UserCollection>>,
     pub cached_fallbacks: HashMap<u64, UserCollection>,
+    pub committed_rev: u64,
+    pub known_schedule_rev: u64,
+    pub overrides_rev: u64,
 }
 
 impl CollectionsProjectionModel {
@@ -431,10 +504,26 @@ impl CollectionsProjectionModel {
         self.committed = None;
         self.local_overrides.clear();
         self.cached_fallbacks.clear();
+        self.committed_rev = self.committed_rev.wrapping_add(1);
+        self.known_schedule_rev = self.known_schedule_rev.wrapping_add(1);
+        self.overrides_rev = self.overrides_rev.wrapping_add(1);
     }
 
     pub fn absorb_airing_records(&mut self, records: &HashMap<u64, AiringCacheRecord>) {
-        merge_known_airing_records(&mut self.known_airing_records, records);
+        let mut changed = false;
+        for (&subject_id, record) in records {
+            let replace = match self.known_airing_records.get(&subject_id) {
+                None => true,
+                Some(prev) => record.fetched_at() >= prev.fetched_at() && prev != record,
+            };
+            if replace {
+                self.known_airing_records.insert(subject_id, record.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.known_schedule_rev = self.known_schedule_rev.wrapping_add(1);
+        }
     }
 
     pub fn absorb_episode_schedule(
@@ -450,8 +539,13 @@ impl CollectionsProjectionModel {
         if replace {
             let main_eps: Vec<Episode> =
                 episodes.into_iter().filter(|ep| ep.ep_type == 0).collect();
-            self.known_episodes.insert(subject_id, main_eps);
-            self.known_episode_checked_at.insert(subject_id, checked_at);
+            let changed = self.known_episodes.get(&subject_id) != Some(&main_eps)
+                || self.known_episode_checked_at.get(&subject_id) != Some(&checked_at);
+            if changed {
+                self.known_episodes.insert(subject_id, main_eps);
+                self.known_episode_checked_at.insert(subject_id, checked_at);
+                self.known_schedule_rev = self.known_schedule_rev.wrapping_add(1);
+            }
         }
     }
 
@@ -491,11 +585,12 @@ impl CollectionsProjectionModel {
         pending_tasks: &[CollectionTask],
         username: &str,
         cross_season_count: bool,
-    ) {
+    ) -> bool {
         self.absorb_airing_records(&inputs.airing_records);
         for (&id, eps) in &inputs.episodes {
             if !self.known_episodes.contains_key(&id) {
                 self.known_episodes.insert(id, eps.clone());
+                self.known_schedule_rev = self.known_schedule_rev.wrapping_add(1);
             }
         }
 
@@ -503,10 +598,10 @@ impl CollectionsProjectionModel {
             && prev.scope_key == scope_key
         {
             if source == DataSource::Cache {
-                return;
+                return false;
             }
             if prev.inputs == inputs {
-                return;
+                return false;
             }
         }
 
@@ -529,6 +624,7 @@ impl CollectionsProjectionModel {
             .iter()
             .map(|c| (c.subject_id, c))
             .collect();
+        let prev_override_len = self.local_overrides.len();
         self.local_overrides.retain(|id, local| match local {
             Some(col) if col.collection_type == collection_type => {
                 by_id.get(id).is_none_or(|base| {
@@ -537,6 +633,9 @@ impl CollectionsProjectionModel {
             }
             _ => by_id.contains_key(id),
         });
+        if self.local_overrides.len() != prev_override_len {
+            self.overrides_rev = self.overrides_rev.wrapping_add(1);
+        }
 
         self.committed = Some(CommittedCollectionsState {
             inputs,
@@ -544,6 +643,8 @@ impl CollectionsProjectionModel {
             source,
             projected,
         });
+        self.committed_rev = self.committed_rev.wrapping_add(1);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,9 +904,37 @@ fn ms_until_next_local_day(now_ms: i64) -> u64 {
     (next_ms - now_ms).max(1000) as u64
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollectionsReprojectKey {
+    scope_key: String,
+    collection_type: CollectionType,
+    today_weekday: u8,
+    now_ms: i64,
+    offsets: AiringOffsets,
+    queue_snapshot: Vec<CollectionTask>,
+    username: String,
+    cross_season_count: bool,
+    committed_rev: u64,
+    known_schedule_rev: u64,
+    overrides_rev: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CollectionsShortcutKey {
+    blocked: bool,
+    overlay_open: bool,
+    is_watching: bool,
+    has_items: bool,
+    search_empty: bool,
+}
+
 pub struct CollectionsPage {
     app_state: Entity<AppState>,
     model: CollectionsProjectionModel,
+    dirty: bool,
+    keyword_cache: SubjectKeywordCache,
+    last_reproject_key: Option<CollectionsReprojectKey>,
+    last_shortcut_key: Option<CollectionsShortcutKey>,
     page: usize,
     focused_index: usize,
     page_state_map: HashMap<(u8, String), (usize, usize)>,
@@ -838,7 +967,13 @@ impl CollectionsPage {
         let shortcut_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let capture_shortcut_handle = ShortcutRegistrationHandle::new(keymap);
 
-        cx.observe(&app_state, |this, _, cx| {
+        cx.observe(&app_state, |this, state_ent, cx| {
+            if *state_ent.read(cx).route() != Route::Collections {
+                this.dirty = true;
+                this.unregister_shortcuts();
+                return;
+            }
+            this.dirty = false;
             this.sync_with_app_state(cx);
             cx.notify();
         })
@@ -858,6 +993,10 @@ impl CollectionsPage {
         Self {
             app_state,
             model: CollectionsProjectionModel::default(),
+            dirty: true,
+            keyword_cache: HashMap::new(),
+            last_reproject_key: None,
+            last_shortcut_key: None,
             page: 1,
             focused_index: 0,
             page_state_map: HashMap::new(),
@@ -899,6 +1038,37 @@ impl CollectionsPage {
         );
     }
 
+    fn unregister_shortcuts(&mut self) {
+        if self.last_shortcut_key.take().is_some() {
+            self.shortcut_handle.unregister();
+            self.capture_shortcut_handle.unregister();
+        }
+    }
+
+    fn current_reproject_key(
+        &self,
+        scope_key: &str,
+        collection_type: CollectionType,
+        offsets: &AiringOffsets,
+        queue_snapshot: &[CollectionTask],
+        username: &str,
+        cross_season_count: bool,
+    ) -> CollectionsReprojectKey {
+        CollectionsReprojectKey {
+            scope_key: scope_key.to_string(),
+            collection_type,
+            today_weekday: self.today_weekday,
+            now_ms: self.now_ms,
+            offsets: offsets.clone(),
+            queue_snapshot: queue_snapshot.to_vec(),
+            username: username.to_string(),
+            cross_season_count,
+            committed_rev: self.model.committed_rev,
+            known_schedule_rev: self.model.known_schedule_rev,
+            overrides_rev: self.model.overrides_rev,
+        }
+    }
+
     fn sync_with_app_state(&mut self, cx: &mut Context<Self>) {
         let (
             is_collections_route,
@@ -907,11 +1077,6 @@ impl CollectionsPage {
             username,
             collection_type,
             filter_text,
-            queue_snapshot,
-            offsets,
-            cross_season_count,
-            memory_col_page,
-            memory_calendar,
             return_page,
             return_focused_index,
         ) = {
@@ -925,11 +1090,6 @@ impl CollectionsPage {
                 state.username().to_string(),
                 col_type,
                 params.collections_filter.clone(),
-                state.queue_snapshot().to_vec(),
-                state.airing_offsets().clone(),
-                state.config().general.cross_season_count,
-                state.collections_memory().get(&col_type.as_u8()).cloned(),
-                state.calendar_memory().cloned(),
                 params.return_page,
                 params.return_focused_index,
             )
@@ -942,6 +1102,8 @@ impl CollectionsPage {
             self.hydrated_scopes.clear();
             self.swr_started_scopes.clear();
             self.page_state_map.clear();
+            self.keyword_cache.clear();
+            self.last_reproject_key = None;
             self.collections_error = None;
             self.calendar_error = None;
             self.in_flight_episode_ids.clear();
@@ -954,22 +1116,23 @@ impl CollectionsPage {
 
         if !authenticated || username.is_empty() {
             if !is_collections_route {
-                self.shortcut_handle.unregister();
-                self.capture_shortcut_handle.unregister();
+                self.dirty = true;
+                self.unregister_shortcuts();
             }
             return;
         }
 
         if self.last_collection_type != collection_type || self.last_filter_text != filter_text {
-            self.save_page_state(self.last_collection_type, &self.last_filter_text.clone());
+            let prev_col_type = self.last_collection_type;
+            let prev_filter = std::mem::replace(&mut self.last_filter_text, filter_text.clone());
+            self.save_page_state(prev_col_type, &prev_filter);
             self.last_collection_type = collection_type;
-            self.last_filter_text = filter_text.clone();
             if let (Some(rp), Some(ri)) = (return_page, return_focused_index) {
                 self.page = rp.max(1);
                 self.focused_index = ri;
                 self.last_page_for_focus = self.page;
             } else if let Some(&(saved_page, saved_idx)) =
-                self.page_state_map.get(&(collection_type.as_u8(), filter_text.clone()))
+                self.page_state_map.get(&(collection_type.as_u8(), filter_text))
             {
                 self.page = saved_page.max(1);
                 self.focused_index = saved_idx;
@@ -985,44 +1148,58 @@ impl CollectionsPage {
         }
 
         if !is_collections_route {
-            self.shortcut_handle.unregister();
-            self.capture_shortcut_handle.unregister();
+            self.dirty = true;
+            self.unregister_shortcuts();
             return;
         }
+        self.dirty = false;
 
         let scope_key = scope_key_for(&username, collection_type);
         let is_watching = collection_type == CollectionType::Doing;
 
-        // 同步 AppState 中已更新的单个收藏确认快照（worker 完成时写入）与队列乐观状态
-        for t in &queue_snapshot {
-            self.observed_subject_ids.insert(task_subject_id(t));
-        }
-        if let Some(ref page_data) = memory_col_page {
-            for c in &page_data.data {
-                self.observed_subject_ids.insert(c.subject_id);
+        let (queue_snapshot, offsets, cross_season_count, db_handle) = {
+            let state_ref = self.app_state.read(cx);
+            let queue_snapshot = state_ref.queue_snapshot().to_vec();
+            for t in &queue_snapshot {
+                self.observed_subject_ids.insert(task_subject_id(t));
             }
-        }
-        let state_ref = self.app_state.read(cx);
-        for &sid in &self.observed_subject_ids {
-            if let Some(col) = state_ref.synced_collection_snapshot(sid) {
-                self.model.local_overrides.insert(sid, Some(col));
+            if let Some(page_data) = state_ref.collections_memory().get(&collection_type.as_u8()) {
+                for c in &page_data.data {
+                    self.observed_subject_ids.insert(c.subject_id);
+                }
             }
-        }
-        let mut fallback_ids: HashSet<u64> = HashSet::new();
+            for &sid in &self.observed_subject_ids {
+                if let Some(col) = state_ref.synced_collection_snapshot(sid) {
+                    let changed = self
+                        .model
+                        .local_overrides
+                        .get(&sid)
+                        .is_none_or(|prev| prev.as_ref() != Some(&col));
+                    if changed {
+                        self.model.local_overrides.insert(sid, Some(col));
+                        self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
+                    }
+                }
+            }
+            (
+                queue_snapshot,
+                state_ref.airing_offsets().clone(),
+                state_ref.config().general.cross_season_count,
+                state_ref.db().clone(),
+            )
+        };
+
         for t in &queue_snapshot {
             if task_username(t) == username {
-                fallback_ids.insert(task_subject_id(t));
+                let sid = task_subject_id(t);
+                if !self.model.cached_fallbacks.contains_key(&sid)
+                    && let Ok(Some(col)) = db_handle.read_cached_collection(&username, sid)
+                {
+                    self.model.cached_fallbacks.insert(sid, col);
+                    self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
+                }
             }
         }
-        let db_handle = state_ref.db().clone();
-        for sid in fallback_ids {
-            if !self.model.cached_fallbacks.contains_key(&sid)
-                && let Ok(Some(col)) = db_handle.read_cached_collection(&username, sid)
-            {
-                self.model.cached_fallbacks.insert(sid, col);
-            }
-        }
-        let _ = state_ref;
 
         // Phase 1: 首屏离线优先本地 SQLite 快照加载（无任何网络等待）
         if !self.hydrated_scopes.contains(&scope_key) {
@@ -1035,23 +1212,50 @@ impl CollectionsPage {
                     &queue_snapshot,
                 );
             for (k, v) in offline_fallbacks {
-                self.model.cached_fallbacks.insert(k, v);
+                if self.model.cached_fallbacks.get(&k) != Some(&v) {
+                    self.model.cached_fallbacks.insert(k, v);
+                    self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
+                }
             }
             self.model.absorb_airing_records(&offline_airing);
+            let mut ep_checked_seeds: Vec<(u64, u64)> = Vec::new();
             for (id, (eps, checked_at)) in offline_eps {
+                if checked_at > 0 {
+                    ep_checked_seeds.push((id, checked_at as u64));
+                }
                 self.model.absorb_episode_schedule(id, eps, checked_at);
             }
+            if !ep_checked_seeds.is_empty() {
+                self.app_state.update(cx, |s, _| {
+                    for (id, ts) in ep_checked_seeds {
+                        if s.episode_checked_at(id).is_none_or(|prev| ts > prev) {
+                            s.set_episode_checked_at(id, ts);
+                        }
+                    }
+                });
+            }
 
-            let initial_page = memory_col_page.clone().or(offline_page);
-            let initial_cal = memory_calendar.clone().unwrap_or(offline_cal);
+            let (mem_page_opt, mem_cal_opt) = {
+                let state = self.app_state.read(cx);
+                (
+                    state
+                        .collections_memory()
+                        .get(&collection_type.as_u8())
+                        .cloned(),
+                    state.calendar_memory().cloned(),
+                )
+            };
+            let has_mem_page = mem_page_opt.is_some();
+            let initial_page = mem_page_opt.or(offline_page);
+            let initial_cal = mem_cal_opt.unwrap_or(offline_cal);
             if let Some(page_val) = initial_page {
                 for c in &page_val.data {
                     self.observed_subject_ids.insert(c.subject_id);
                 }
                 let inputs = self.model.build_inputs_for(page_val.data, initial_cal);
-                self.model.commit_snapshot(
+                if self.model.commit_snapshot(
                     &scope_key,
-                    if memory_col_page.is_some() {
+                    if has_mem_page {
                         DataSource::Network
                     } else {
                         DataSource::Cache
@@ -1064,55 +1268,106 @@ impl CollectionsPage {
                     &queue_snapshot,
                     &username,
                     cross_season_count,
-                );
+                ) {
+                    self.last_reproject_key = Some(self.current_reproject_key(
+                        &scope_key,
+                        collection_type,
+                        &offsets,
+                        &queue_snapshot,
+                        &username,
+                        cross_season_count,
+                    ));
+                }
             }
         }
 
         // 若 AppState::collections_memory / calendar_memory 已更新（来自 auto-refresh 或 Ctrl+R），同步进已提交视图
-        if let Some(mem_page) = memory_col_page {
-            for c in &mem_page.data {
-                self.observed_subject_ids.insert(c.subject_id);
+        let network_inputs_to_commit: Option<CollectionsDisplayInputs> = {
+            let state = self.app_state.read(cx);
+            if let Some(mem_page) = state.collections_memory().get(&collection_type.as_u8()) {
+                for c in &mem_page.data {
+                    self.observed_subject_ids.insert(c.subject_id);
+                }
+                let cal_slice: &[CalendarItem] = state
+                    .calendar_memory()
+                    .map(|c| c.as_slice())
+                    .unwrap_or_else(|| {
+                        self.model
+                            .committed
+                            .as_ref()
+                            .map(|c| c.inputs.calendar.as_slice())
+                            .unwrap_or(&[])
+                    });
+                let already_same = self.model.committed.as_ref().is_some_and(|c| {
+                    c.scope_key == scope_key
+                        && c.source == DataSource::Network
+                        && c.inputs.collections == mem_page.data.as_slice()
+                        && c.inputs.calendar == cal_slice
+                });
+                if already_same {
+                    None
+                } else {
+                    Some(
+                        self.model
+                            .build_inputs_for(mem_page.data.clone(), cal_slice.to_vec()),
+                    )
+                }
+            } else {
+                None
             }
-            let cal = memory_calendar.unwrap_or_else(|| {
-                self.model
-                    .committed
-                    .as_ref()
-                    .map(|c| c.inputs.calendar.clone())
-                    .unwrap_or_default()
-            });
-            let inputs = self.model.build_inputs_for(mem_page.data, cal);
-            let already_same = self
-                .model
-                .committed
-                .as_ref()
-                .is_some_and(|c| c.scope_key == scope_key && c.inputs == inputs && c.source == DataSource::Network);
-            if !already_same {
-                self.model.commit_snapshot(
-                    &scope_key,
-                    DataSource::Network,
-                    inputs,
-                    collection_type,
-                    self.today_weekday,
-                    self.now_ms,
-                    &offsets,
-                    &queue_snapshot,
-                    &username,
-                    cross_season_count,
-                );
-            }
+        };
+        if let Some(inputs) = network_inputs_to_commit
+            && self.model.commit_snapshot(
+                &scope_key,
+                DataSource::Network,
+                inputs,
+                collection_type,
+                self.today_weekday,
+                self.now_ms,
+                &offsets,
+                &queue_snapshot,
+                &username,
+                cross_season_count,
+            )
+        {
+            self.last_reproject_key = Some(self.current_reproject_key(
+                &scope_key,
+                collection_type,
+                &offsets,
+                &queue_snapshot,
+                &username,
+                cross_season_count,
+            ));
         }
 
-        // 在本地提交之上即时重投影（偏置 / 队列 / 时钟 / 跨季开关）
-        self.model.reproject(
+        // 在本地提交之上即时重投影（仅在输入/偏置/队列/时钟/跨季开关变化时重算）
+        let reproject_key = self.current_reproject_key(
             &scope_key,
             collection_type,
-            self.today_weekday,
-            self.now_ms,
             &offsets,
             &queue_snapshot,
             &username,
             cross_season_count,
         );
+        if self
+            .model
+            .committed
+            .as_ref()
+            .is_some_and(|c| c.scope_key == scope_key)
+            && self.last_reproject_key.as_ref() != Some(&reproject_key)
+        {
+            self.model.reproject(
+                &scope_key,
+                collection_type,
+                self.today_weekday,
+                self.now_ms,
+                &offsets,
+                &queue_snapshot,
+                &username,
+                cross_season_count,
+            );
+            self.last_reproject_key = Some(reproject_key);
+        }
 
         // Phase 2: 后台 SWR 与在看排期补全
         if !self.swr_started_scopes.contains(&scope_key) {
@@ -1163,12 +1418,18 @@ impl CollectionsPage {
             )
         };
 
-        if existing_mem.is_some() && (collection_type != CollectionType::Doing || existing_cal.is_some()) {
+        let cache_key = get_collections_cache_key(collection_type, &username);
+        let is_watching = collection_type == CollectionType::Doing;
+        let skip_col = existing_mem.is_some()
+            || stale_refresh.has_cache_refresh_in_flight(&[cache_key.as_str()]);
+        let skip_cal = !is_watching
+            || existing_cal.is_some()
+            || stale_refresh.has_cache_refresh_in_flight(&[CALENDAR_CACHE_KEY]);
+
+        if skip_col && skip_cal {
             return;
         }
 
-        let cache_key = get_collections_cache_key(collection_type, &username);
-        let is_watching = collection_type == CollectionType::Doing;
         let app_weak = self.app_state.downgrade();
         let baseline = existing_mem.or_else(|| {
             self.model.committed.as_ref().and_then(|c| {
@@ -1188,11 +1449,15 @@ impl CollectionsPage {
             let _ = app_for_fetch.update(cx, |s, cx| s.begin_fetch("收藏", cx));
             let (col_res, cal_res) = runtime
                 .spawn(async move {
-                    let _col_guard = stale_refresh.begin_cache_refresh(cache_key.clone());
-                    let _cal_guard = is_watching
+                    let _col_guard = (!skip_col)
+                        .then(|| stale_refresh.begin_cache_refresh(cache_key.clone()));
+                    let _cal_guard = (!skip_cal)
                         .then(|| stale_refresh.begin_cache_refresh(CALENDAR_CACHE_KEY));
 
                     let col_fut = async {
+                        if skip_col {
+                            return Ok(None);
+                        }
                         let page_res = if is_watching {
                             client
                                 .get_all_user_collections(&username, Some(CollectionType::Doing))
@@ -1264,14 +1529,14 @@ impl CollectionsPage {
                                         }
                                     }
                                 }
-                                Ok(merged)
+                                Ok(Some(merged))
                             }
                             Err(e) => Err(e.to_string()),
                         }
                     };
 
                     let cal_fut = async {
-                        if !is_watching {
+                        if skip_cal {
                             return Ok(None);
                         }
                         match client.get_calendar().await {
@@ -1304,7 +1569,7 @@ impl CollectionsPage {
                 Ok(_) => None,
             };
 
-            if let Ok(incoming_page) = col_res {
+            if let Ok(Some(incoming_page)) = col_res {
                 let _ = app_weak.update(cx, |s, cx| {
                     let merged_live = if let Some(live_mem) =
                         s.collections_memory().get(&collection_type.as_u8())
@@ -1344,7 +1609,9 @@ impl CollectionsPage {
                 } else if let Some(err) = cal_err {
                     this.calendar_error = Some(err);
                 }
-                if this.model.committed.as_ref().is_some_and(|c| c.scope_key == scope_key) {
+                if (final_col_page.is_some() || final_cal.is_some())
+                    && this.model.committed.as_ref().is_some_and(|c| c.scope_key == scope_key)
+                {
                     let cur = this.model.committed.as_ref().unwrap().inputs.clone();
                     let next_cols = final_col_page
                         .map(|p| p.data)
@@ -1360,7 +1627,7 @@ impl CollectionsPage {
                             s.config().general.cross_season_count,
                         )
                     };
-                    this.model.commit_snapshot(
+                    if this.model.commit_snapshot(
                         &scope_key,
                         DataSource::Network,
                         inputs,
@@ -1371,7 +1638,16 @@ impl CollectionsPage {
                         &queue_snap,
                         &uname,
                         cross_season,
-                    );
+                    ) {
+                        this.last_reproject_key = Some(this.current_reproject_key(
+                            &scope_key,
+                            collection_type,
+                            &offsets,
+                            &queue_snap,
+                            &uname,
+                            cross_season,
+                        ));
+                    }
                 }
                 this.kick_schedule_refreshes(&scope_key, cx);
                 cx.notify();
@@ -1386,12 +1662,14 @@ impl CollectionsPage {
             return;
         };
 
-        let raw_collections = committed.inputs.collections.clone();
-        if raw_collections.is_empty() {
+        if committed.inputs.collections.is_empty() {
             return;
         }
-        let calendar = committed.inputs.calendar.clone();
-        let selection = select_airing_subjects(&raw_collections, Some(&calendar), true);
+        let selection = select_airing_subjects(
+            &committed.inputs.collections,
+            Some(&committed.inputs.calendar),
+            true,
+        );
 
         let now = current_time_ms();
         let (ep_round_start, airing_round_start, bangumi, anilist, db, runtime) = {
@@ -1406,16 +1684,18 @@ impl CollectionsPage {
             )
         };
 
-        // 1. BGM 剧集排期（30 分钟新鲜度）
+        // 1. BGM 剧集排期（30 分钟新鲜度：先读内存 episode_checked_at，未命中再在 Tokio 异步检查 SQLite）
         let mut ep_ids_to_fetch = Vec::new();
-        for id in selection.all_episode_ids {
-            if self.in_flight_episode_ids.contains(&id) {
-                continue;
-            }
-            let cached_rec = read_episode_schedule_cache(&db, id).ok().flatten();
-            if should_refresh_episode_record(cached_rec.as_ref(), now, ep_round_start) {
-                self.in_flight_episode_ids.insert(id);
-                ep_ids_to_fetch.push(id);
+        {
+            let state = self.app_state.read(cx);
+            for id in selection.all_episode_ids {
+                if self.in_flight_episode_ids.contains(&id) {
+                    continue;
+                }
+                if state.should_refresh_episode_schedule(id, now, ep_round_start) {
+                    self.in_flight_episode_ids.insert(id);
+                    ep_ids_to_fetch.push(id);
+                }
             }
         }
 
@@ -1423,45 +1703,95 @@ impl CollectionsPage {
             let scope_owned = scope_key.to_string();
             let app_fetch = self.app_state.clone();
             let bgm_ep = bangumi.clone();
-            let db_ep = db.clone();
+            let db_ep_check = db.clone();
+            let db_ep_write = db.clone();
+            let rt_ep = runtime.clone();
             let fetched_ids_for_cleanup = ep_ids_to_fetch.clone();
 
             cx.spawn(async move |weak, cx| {
-                let _ = app_fetch.update(cx, |s, cx| s.begin_fetch("剧集", cx));
-                let results = runtime
+                let (mut results, stale_ids) = rt_ep
                     .spawn(async move {
-                        let mut out = Vec::with_capacity(ep_ids_to_fetch.len());
+                        let mut fresh = Vec::new();
+                        let mut stale = Vec::new();
                         for id in ep_ids_to_fetch {
-                            if let Ok(paged) = bgm_ep.get_episodes(id).await {
+                            let cached_rec = read_episode_schedule_cache(&db_ep_check, id)
+                                .ok()
+                                .flatten();
+                            if !should_refresh_episode_record(
+                                cached_rec.as_ref(),
+                                now,
+                                ep_round_start,
+                            ) && let Some(rec) = cached_rec
+                            {
                                 let main_eps: Vec<Episode> =
-                                    paged.data.into_iter().filter(|e| e.ep_type == 0).collect();
-                                let checked_at = current_time_ms();
-                                let rec = EpisodeScheduleCache {
-                                    episodes: main_eps.clone(),
-                                    checked_at,
-                                };
-                                let _ = write_episode_schedule_cache(&db_ep, id, &rec);
-                                out.push((id, main_eps, checked_at));
+                                    rec.episodes.into_iter().filter(|e| e.ep_type == 0).collect();
+                                fresh.push((id, main_eps, rec.checked_at));
+                            } else {
+                                stale.push(id);
                             }
                         }
-                        out
+                        (fresh, stale)
                     })
                     .await
                     .unwrap_or_default();
 
-                let _ = app_fetch.update(cx, |s, cx| s.end_fetch("剧集", cx));
+                let had_stale = !stale_ids.is_empty();
+                if had_stale {
+                    let _ = app_fetch.update(cx, |s, cx| s.begin_fetch("剧集", cx));
+                    let net_results = rt_ep
+                        .spawn(async move {
+                            let mut out = Vec::with_capacity(stale_ids.len());
+                            for id in stale_ids {
+                                if let Ok(paged) = bgm_ep.get_episodes(id).await {
+                                    let main_eps: Vec<Episode> = paged
+                                        .data
+                                        .into_iter()
+                                        .filter(|e| e.ep_type == 0)
+                                        .collect();
+                                    let checked_at = current_time_ms();
+                                    let rec = EpisodeScheduleCache {
+                                        episodes: main_eps.clone(),
+                                        checked_at,
+                                    };
+                                    let _ = write_episode_schedule_cache(&db_ep_write, id, &rec);
+                                    out.push((id, main_eps, checked_at));
+                                }
+                            }
+                            out
+                        })
+                        .await
+                        .unwrap_or_default();
+                    let _ = app_fetch.update(cx, |s, cx| s.end_fetch("剧集", cx));
+                    results.extend(net_results);
+                }
 
                 let _ = weak.update(cx, |this, cx| {
                     for id in fetched_ids_for_cleanup {
                         this.in_flight_episode_ids.remove(&id);
                     }
                     if !results.is_empty() {
+                        let checked_updates: Vec<(u64, u64)> = results
+                            .iter()
+                            .map(|(id, _, checked_at)| (*id, (*checked_at).max(0) as u64))
+                            .collect();
+                        let _ = this.app_state.update(cx, |s, _| {
+                            for (id, ts) in checked_updates {
+                                s.set_episode_checked_at(id, ts);
+                            }
+                        });
+                        let prev_rev = this.model.known_schedule_rev;
                         for (id, eps, checked_at) in results {
                             this.model.absorb_episode_schedule(id, eps, checked_at);
                         }
-                        this.recommit_network_schedules(&scope_owned, cx);
+                        if this.model.known_schedule_rev != prev_rev {
+                            this.recommit_network_schedules(&scope_owned, cx);
+                            cx.notify();
+                        } else if had_stale || this.is_manual_syncing {
+                            cx.notify();
+                        }
+                    } else if had_stale || this.is_manual_syncing {
+                        cx.notify();
                     }
-                    cx.notify();
                 });
             })
             .detach();
@@ -1606,7 +1936,7 @@ impl CollectionsPage {
                 s.config().general.cross_season_count,
             )
         };
-        self.model.commit_snapshot(
+        if self.model.commit_snapshot(
             scope_key,
             DataSource::Network,
             inputs,
@@ -1617,7 +1947,16 @@ impl CollectionsPage {
             &queue_snap,
             &uname,
             cross_season,
-        );
+        ) {
+            self.last_reproject_key = Some(self.current_reproject_key(
+                scope_key,
+                col_type,
+                &offsets,
+                &queue_snap,
+                &uname,
+                cross_season,
+            ));
+        }
     }
 
     fn ensure_clock_timer(&mut self, scope_key: &str, cx: &mut Context<Self>) {
@@ -1669,9 +2008,13 @@ impl CollectionsPage {
                 this.now_ms = current_time_ms();
                 this.today_weekday = today_bangumi_weekday(this.now_ms);
                 this.last_scheduled_clock_boundary = None;
-                this.sync_with_app_state(cx);
-                this.kick_schedule_refreshes(&scope_owned, cx);
-                cx.notify();
+                if *this.app_state.read(cx).route() == Route::Collections {
+                    this.sync_with_app_state(cx);
+                    this.kick_schedule_refreshes(&scope_owned, cx);
+                    cx.notify();
+                } else {
+                    this.dirty = true;
+                }
             });
         })
         .detach();
@@ -1704,12 +2047,19 @@ impl CollectionsPage {
         cx.notify();
     }
 
-    fn current_paged_items(&self, cx: &gpui_kit::App) -> (Vec<SortedCollection>, usize, usize, usize) {
-        let state = self.app_state.read(cx);
-        let username = state.username();
-        let col_type = Self::current_collection_type(state);
-        let filter_text = state.route_params().collections_filter.as_str();
-        let scope_key = scope_key_for(username, col_type);
+    fn current_paged_items(
+        &mut self,
+        cx: &gpui_kit::App,
+    ) -> (Vec<SortedCollection>, usize, usize, usize) {
+        let (scope_key, filter_text) = {
+            let state = self.app_state.read(cx);
+            let username = state.username();
+            let col_type = Self::current_collection_type(state);
+            (
+                scope_key_for(username, col_type),
+                state.route_params().collections_filter.clone(),
+            )
+        };
 
         let visible_sorted = self
             .model
@@ -1717,48 +2067,39 @@ impl CollectionsPage {
             .map(|p| p.sorted.as_slice())
             .unwrap_or(&[]);
 
-        let filtered = filter_collections_by_keyword(visible_sorted, filter_text);
-        let total_items = if filter_text.is_empty() {
-            visible_sorted.len()
-        } else {
-            filtered.len()
-        };
-        let total_pages = if filter_text.is_empty() {
-            visible_sorted.len().div_ceil(LIMIT).max(1)
-        } else {
-            filtered.len().div_ceil(LIMIT).max(1)
-        };
-        let clamped_page = self.page.clamp(1, total_pages);
-        let start = (clamped_page - 1) * LIMIT;
-        let end = (start + LIMIT).min(filtered.len());
-        let paged = if start < filtered.len() {
-            filtered[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        (paged, clamped_page, total_pages, total_items)
+        paginate_sorted_collections(visible_sorted, &filter_text, self.page, &mut self.keyword_cache)
     }
 
-    fn sync_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let state_ref = self.app_state.read(cx);
-        let is_collections = *state_ref.route() == Route::Collections;
-        let blocked = state_ref.is_bootstrap_blocked();
-        let overlay_open = state_ref.is_filter_palette_open()
-            || state_ref.is_sync_queue_expanded()
-            || state_ref.is_proxy_modal_open();
-        let is_watching = Self::current_collection_type(state_ref) == CollectionType::Doing;
-        let search_text = state_ref.route_params().collections_filter.clone();
+    fn sync_shortcuts(&mut self, has_items: bool, cx: &mut Context<Self>) {
+        let (is_collections, blocked, overlay_open, is_watching, search_empty) = {
+            let state_ref = self.app_state.read(cx);
+            (
+                *state_ref.route() == Route::Collections,
+                state_ref.is_bootstrap_blocked(),
+                state_ref.is_filter_palette_open()
+                    || state_ref.is_sync_queue_expanded()
+                    || state_ref.is_proxy_modal_open(),
+                Self::current_collection_type(state_ref) == CollectionType::Doing,
+                state_ref.route_params().collections_filter.is_empty(),
+            )
+        };
 
         if !is_collections {
-            self.shortcut_handle.unregister();
-            self.capture_shortcut_handle.unregister();
+            self.unregister_shortcuts();
             return;
         }
 
-        let (paged, _, total_pages, _) = self.current_paged_items(cx);
-        let len = paged.len();
-        let focused_index = self.focused_index.min(len.saturating_sub(1));
+        let key = CollectionsShortcutKey {
+            blocked,
+            overlay_open,
+            is_watching,
+            has_items,
+            search_empty,
+        };
+        if self.last_shortcut_key == Some(key) {
+            return;
+        }
+        self.last_shortcut_key = Some(key);
 
         // Capture: Ctrl+ArrowLeft / Ctrl+ArrowRight 翻页，避免被顶部聚焦 InputState 的词移吞键
         let self_for_cap_page = cx.entity().downgrade();
@@ -1767,10 +2108,11 @@ impl CollectionsPage {
                 ShortcutSpec::keys(["ArrowLeft", "ArrowRight"])
                     .with_mod(true)
                     .stop_propagation(true)
-                    .when(move |_| !blocked && !overlay_open && len > 0),
+                    .when(move |_| !blocked && !overlay_open && has_items),
                 Rc::new(move |ctx, _, cx| {
                     let is_left = ctx.key == "ArrowLeft";
                     let _ = self_for_cap_page.update(cx, |this, cx| {
+                        let (_, _, total_pages, _) = this.current_paged_items(cx);
                         this.change_page(is_left, total_pages, cx);
                     });
                 }),
@@ -1783,16 +2125,12 @@ impl CollectionsPage {
         );
 
         let self_for_refresh = cx.entity().downgrade();
-        let app_for_open = self.app_state.clone();
-        let paged_for_open = paged.clone();
-        let app_for_copy = self.app_state.clone();
-        let paged_for_copy = paged.clone();
+        let self_for_open = cx.entity().downgrade();
+        let self_for_copy = cx.entity().downgrade();
         let self_for_page = cx.entity().downgrade();
         let self_for_up = cx.entity().downgrade();
         let self_for_down = cx.entity().downgrade();
         let self_for_enter = cx.entity().downgrade();
-        let paged_for_enter = paged;
-        let search_empty = search_text.is_empty();
 
         let bindings = vec![
             GpuiShortcutBinding::new(
@@ -1808,29 +2146,39 @@ impl CollectionsPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("o")
                     .with_mod(true)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_items),
                 Rc::new(move |_, _, cx| {
-                    if let Some(item) = paged_for_open.get(focused_index) {
-                        let _ = app_for_open.read(cx).open_external_url(&format!(
+                    let _ = self_for_open.update(cx, |this, cx| {
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        if paged.is_empty() {
+                            return;
+                        }
+                        let idx = this.focused_index.min(paged.len() - 1);
+                        let _ = this.app_state.read(cx).open_external_url(&format!(
                             "https://bgm.tv/subject/{}",
-                            item.collection.subject.id
+                            paged[idx].collection.subject.id
                         ));
-                    }
+                    });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(true)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_items),
                 Rc::new(move |_, _, cx| {
-                    if let Some(item) = paged_for_copy.get(focused_index) {
-                        let s = &item.collection.subject;
+                    let _ = self_for_copy.update(cx, |this, cx| {
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        if paged.is_empty() {
+                            return;
+                        }
+                        let idx = this.focused_index.min(paged.len() - 1);
+                        let s = &paged[idx].collection.subject;
                         let raw_title = if s.name_cn.is_empty() {
                             &s.name
                         } else {
                             &s.name_cn
                         };
-                        let state = app_for_copy.read(cx);
+                        let state = this.app_state.read(cx);
                         let copy_title = get_subject_title_for_copy(
                             raw_title,
                             state.config().general.copy_title_with_season,
@@ -1839,15 +2187,16 @@ impl CollectionsPage {
                             state.show_toast(ToastRequest::success("已复制条目名"));
                             state.hide_window();
                         }
-                    }
+                    });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::keys(["ArrowLeft", "ArrowRight"])
-                    .when(move |ctx| len > 0 && (ctx.mod_pressed || search_empty)),
+                    .when(move |ctx| has_items && (ctx.mod_pressed || search_empty)),
                 Rc::new(move |ctx, _, cx| {
                     let is_left = ctx.key == "ArrowLeft";
                     let _ = self_for_page.update(cx, |this, cx| {
+                        let (_, _, total_pages, _) = this.current_paged_items(cx);
                         this.change_page(is_left, total_pages, cx);
                     });
                 }),
@@ -1855,34 +2204,39 @@ impl CollectionsPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("ArrowUp")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_items),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_up.update(cx, |this, cx| {
-                        this.move_focus(-1, len, cx);
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        this.move_focus(-1, paged.len(), cx);
                     });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("ArrowDown")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_items),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_down.update(cx, |this, cx| {
-                        this.move_focus(1, len, cx);
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        this.move_focus(1, paged.len(), cx);
                     });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_items),
                 Rc::new(move |_, _, cx| {
-                    if let Some(item) = paged_for_enter.get(focused_index) {
-                        let sid = item.collection.subject.id as i64;
-                        let _ = self_for_enter.update(cx, |this, cx| {
-                            this.open_subject(sid, cx);
-                        });
-                    }
+                    let _ = self_for_enter.update(cx, |this, cx| {
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        if paged.is_empty() {
+                            return;
+                        }
+                        let idx = this.focused_index.min(paged.len() - 1);
+                        let sid = paged[idx].collection.subject.id as i64;
+                        this.open_subject(sid, cx);
+                    });
                 }),
             ),
         ];
@@ -1995,21 +2349,10 @@ impl CollectionsPage {
 
 impl Render for CollectionsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_with_app_state(cx);
-        self.sync_shortcuts(cx);
+        if self.dirty {
+            self.sync_with_app_state(cx);
+        }
 
-        let (username, col_type, filter_text, offsets) = {
-            let state = self.app_state.read(cx);
-            (
-                state.username().to_string(),
-                Self::current_collection_type(state),
-                state.route_params().collections_filter.clone(),
-                state.airing_offsets().clone(),
-            )
-        };
-
-        let is_watching = col_type == CollectionType::Doing;
-        let scope_key = scope_key_for(&username, col_type);
         let (paged, page, total_pages, total_items) = self.current_paged_items(cx);
 
         if page != self.page {
@@ -2022,6 +2365,25 @@ impl Render for CollectionsPage {
         } else if !paged.is_empty() && self.focused_index >= paged.len() {
             self.focused_index = paged.len() - 1;
         }
+
+        self.sync_shortcuts(!paged.is_empty(), cx);
+
+        let (username, col_type, filter_text, page_offsets) = {
+            let state = self.app_state.read(cx);
+            let page_offsets: Vec<i32> = paged
+                .iter()
+                .map(|item| state.airing_offset_days(item.collection.subject.id))
+                .collect();
+            (
+                state.username().to_string(),
+                Self::current_collection_type(state),
+                state.route_params().collections_filter.clone(),
+                page_offsets,
+            )
+        };
+
+        let is_watching = col_type == CollectionType::Doing;
+        let scope_key = scope_key_for(&username, col_type);
 
         let committed_for_scope = self
             .model
@@ -2157,7 +2519,7 @@ impl Render for CollectionsPage {
             } else {
                 None
             };
-            let offset_days = offsets.get(&s.id).copied().unwrap_or(0);
+            let offset_days = page_offsets[index];
             let score = s
                 .score
                 .filter(|&v| v > 0.0)
@@ -2899,5 +3261,90 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].collection.subject_id, 101);
         assert!(filter_collections_by_keyword(&projected.sorted, "bocchi").is_empty());
+    }
+
+    #[test]
+    fn keyword_cache_memoizes_pinyin_and_invalidates_on_title_change() {
+        let mut s1 = make_collection(201, 1);
+        s1.subject.name = "Sousou no Frieren".to_string();
+        s1.subject.name_cn = "葬送的芙莉莲".to_string();
+
+        let mut items = vec![SortedCollection {
+            collection: s1,
+            group: SortedGroup::AiringNotCaught,
+            weekday: 5,
+            aired_ep: 2,
+        }];
+
+        let mut cache = SubjectKeywordCache::new();
+        let (paged, page, total_pages, total_items) =
+            paginate_sorted_collections(&items, "zsdfll", 1, &mut cache);
+        assert_eq!(paged.len(), 1);
+        assert_eq!(page, 1);
+        assert_eq!(total_pages, 1);
+        assert_eq!(total_items, 1);
+        assert!(cache.contains_key(&201));
+        assert!(
+            cache[&201]
+                .lowercased_keywords
+                .iter()
+                .any(|k| k == "zsdfll")
+        );
+
+        // 标题变更时自动失效并重建拼音索引
+        items[0].collection.subject.name_cn = "孤独摇滚".to_string();
+        let (paged_old, _, _, _) = paginate_sorted_collections(&items, "zsdfll", 1, &mut cache);
+        assert!(paged_old.is_empty());
+        let (paged_new, _, _, _) = paginate_sorted_collections(&items, "gdyg", 1, &mut cache);
+        assert_eq!(paged_new.len(), 1);
+
+        // 空查询直接分页切片
+        let (paged_all, _, _, total) = paginate_sorted_collections(&items, "", 1, &mut cache);
+        assert_eq!(paged_all.len(), 1);
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn projection_model_tracks_revisions_and_skips_noops() {
+        let mut model = CollectionsProjectionModel::default();
+        let scope = scope_key_for("u", CollectionType::Doing);
+        let now_ms = jst_ms("2026-08-01", 12, 0);
+        let offsets = AiringOffsets::new();
+
+        model.absorb_episode_schedule(10, make_episodes_1_to_3(), now_ms);
+        let rev_after_first = model.known_schedule_rev;
+        assert!(rev_after_first > 0);
+        // 相同排期不递增版本
+        model.absorb_episode_schedule(10, make_episodes_1_to_3(), now_ms);
+        assert_eq!(model.known_schedule_rev, rev_after_first);
+
+        let inputs = model.build_inputs_for(vec![make_collection(10, 1)], make_calendar(5, &[10]));
+        assert!(model.commit_snapshot(
+            &scope,
+            DataSource::Network,
+            inputs.clone(),
+            CollectionType::Doing,
+            6,
+            now_ms,
+            &offsets,
+            &[],
+            "u",
+            false,
+        ));
+        let committed_rev = model.committed_rev;
+        // 重复相同快照返回 false 且不递增 committed_rev
+        assert!(!model.commit_snapshot(
+            &scope,
+            DataSource::Network,
+            inputs,
+            CollectionType::Doing,
+            6,
+            now_ms,
+            &offsets,
+            &[],
+            "u",
+            false,
+        ));
+        assert_eq!(model.committed_rev, committed_rev);
     }
 }

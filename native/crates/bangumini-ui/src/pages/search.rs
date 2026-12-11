@@ -13,7 +13,7 @@ use std::rc::Rc;
 use bangumini_core::api::{SearchSort, SearchSubjectsParams};
 use bangumini_core::cache::{current_time_ms, get_preferred_subject_cover_url};
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
-use bangumini_core::models::{SearchResponse, Subject};
+use bangumini_core::models::SearchResponse;
 use bangumini_core::traits::ToastRequest;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, label::Label, v_flex};
@@ -68,8 +68,17 @@ pub fn wrap_focus_index(current: usize, delta: isize, len: usize) -> usize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchShortcutKey {
+    blocked: bool,
+    overlay_open: bool,
+    has_results: bool,
+}
+
 pub struct SearchPage {
     app_state: Entity<AppState>,
+    dirty: bool,
+    last_shortcut_key: Option<SearchShortcutKey>,
     page: usize,
     focused_index: usize,
     last_keyword: String,
@@ -93,8 +102,9 @@ impl SearchPage {
         let capture_shortcut_handle = ShortcutRegistrationHandle::new(keymap);
 
         cx.observe(&app_state, |this, _, cx| {
-            this.sync_with_app_state(cx);
-            cx.notify();
+            if this.sync_with_app_state(cx) {
+                cx.notify();
+            }
         })
         .detach();
 
@@ -103,6 +113,8 @@ impl SearchPage {
 
         Self {
             app_state,
+            dirty: true,
+            last_shortcut_key: None,
             page: 1,
             focused_index: 0,
             last_keyword: initial_keyword,
@@ -120,21 +132,29 @@ impl SearchPage {
         }
     }
 
-    fn sync_with_app_state(&mut self, cx: &mut Context<Self>) {
-        let (is_search, keyword, type_filter) = {
+    fn unregister_shortcuts(&mut self) {
+        if self.last_shortcut_key.take().is_some() {
+            self.shortcut_handle.unregister();
+            self.capture_shortcut_handle.unregister();
+        }
+    }
+
+    fn sync_with_app_state(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_search = *self.app_state.read(cx).route() == Route::Search;
+        if !is_search {
+            self.dirty = true;
+            self.unregister_shortcuts();
+            return false;
+        }
+        self.dirty = false;
+
+        let (keyword, type_filter) = {
             let state = self.app_state.read(cx);
             (
-                *state.route() == Route::Search,
                 state.route_params().search_query.clone(),
                 state.route_params().search_subject_type,
             )
         };
-
-        if !is_search {
-            self.shortcut_handle.unregister();
-            self.capture_shortcut_handle.unregister();
-            return;
-        }
 
         if keyword != self.last_keyword || type_filter != self.last_type_filter {
             self.last_keyword = keyword.clone();
@@ -151,7 +171,7 @@ impl SearchPage {
             self.error = None;
             self.results = None;
             self.in_flight_key = None;
-            return;
+            return true;
         }
 
         if self.last_page_for_focus != self.page {
@@ -177,14 +197,15 @@ impl SearchPage {
             if len > 0 && self.focused_index >= len {
                 self.focused_index = len - 1;
             }
-            return;
+            return true;
         }
 
         if self.in_flight_key.as_ref() == Some(&key) {
-            return;
+            return true;
         }
 
         self.start_search(key, cx);
+        true
     }
 
     fn start_search(&mut self, key: SearchQueryKey, cx: &mut Context<Self>) {
@@ -265,27 +286,31 @@ impl SearchPage {
     }
 
     fn sync_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let state_ref = self.app_state.read(cx);
-        let is_search = *state_ref.route() == Route::Search;
-        let blocked = state_ref.is_bootstrap_blocked();
-        let overlay_open = state_ref.is_filter_palette_open()
-            || state_ref.is_sync_queue_expanded()
-            || state_ref.is_proxy_modal_open();
-        let subjects: Vec<Subject> = self
-            .results
-            .as_ref()
-            .map(|r| r.data.clone())
-            .unwrap_or_default();
-        let total = self.results.as_ref().map(|r| r.total as usize).unwrap_or(0);
-        let total_pages = compute_total_pages(total, SEARCH_PAGE_LIMIT);
-        let focused_index = self.focused_index;
-        let has_results = !subjects.is_empty();
-
+        let (is_search, blocked, overlay_open) = {
+            let state_ref = self.app_state.read(cx);
+            (
+                *state_ref.route() == Route::Search,
+                state_ref.is_bootstrap_blocked(),
+                state_ref.is_filter_palette_open()
+                    || state_ref.is_sync_queue_expanded()
+                    || state_ref.is_proxy_modal_open(),
+            )
+        };
         if !is_search {
-            self.shortcut_handle.unregister();
-            self.capture_shortcut_handle.unregister();
+            self.unregister_shortcuts();
             return;
         }
+
+        let has_results = self.results.as_ref().is_some_and(|r| !r.data.is_empty());
+        let key = SearchShortcutKey {
+            blocked,
+            overlay_open,
+            has_results,
+        };
+        if self.last_shortcut_key == Some(key) {
+            return;
+        }
+        self.last_shortcut_key = Some(key);
 
         // Capture: Ctrl+ArrowLeft / Ctrl+ArrowRight 翻页，避免被顶部聚焦 InputState 的词移吞键
         let self_for_cap_page = cx.entity().downgrade();
@@ -298,6 +323,8 @@ impl SearchPage {
                 Rc::new(move |ctx, _, cx| {
                     let is_left = ctx.key == "ArrowLeft";
                     let _ = self_for_cap_page.update(cx, |this, cx| {
+                        let total = this.results.as_ref().map(|r| r.total as usize).unwrap_or(0);
+                        let total_pages = compute_total_pages(total, SEARCH_PAGE_LIMIT);
                         this.change_page(is_left, total_pages, cx);
                     });
                 }),
@@ -309,55 +336,53 @@ impl SearchPage {
             },
         );
 
-        let app_for_copy = self.app_state.clone();
-        let subjects_for_copy = subjects.clone();
-
-        let app_for_open = self.app_state.clone();
-        let subjects_for_open = subjects.clone();
-
+        let self_for_copy = cx.entity().downgrade();
+        let self_for_open = cx.entity().downgrade();
         let self_for_page = cx.entity().downgrade();
         let self_for_up = cx.entity().downgrade();
         let self_for_down = cx.entity().downgrade();
-
-        let app_for_enter = self.app_state.clone();
-        let subjects_for_enter = subjects;
-
-        let len = subjects_for_copy.len();
+        let self_for_enter = cx.entity().downgrade();
 
         let bindings = vec![
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(true)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |_, _, cx| {
-                    if let Some(s) = subjects_for_copy.get(focused_index) {
-                        let raw_title = if s.name_cn.is_empty() {
-                            &s.name
-                        } else {
-                            &s.name_cn
-                        };
-                        app_for_copy.read(cx).copy_subject_title_and_hide(raw_title);
-                    }
+                    let _ = self_for_copy.update(cx, |this, cx| {
+                        if let Some(s) = this.results.as_ref().and_then(|r| r.data.get(this.focused_index)) {
+                            let raw_title = if s.name_cn.is_empty() {
+                                &s.name
+                            } else {
+                                &s.name_cn
+                            };
+                            this.app_state.read(cx).copy_subject_title_and_hide(raw_title);
+                        }
+                    });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("o")
                     .with_mod(true)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |_, _, cx| {
-                    if let Some(s) = subjects_for_open.get(focused_index) {
-                        let _ = app_for_open
-                            .read(cx)
-                            .open_external_url(&format!("https://bgm.tv/subject/{}", s.id));
-                    }
+                    let _ = self_for_open.update(cx, |this, cx| {
+                        if let Some(s) = this.results.as_ref().and_then(|r| r.data.get(this.focused_index)) {
+                            let _ = this.app_state
+                                .read(cx)
+                                .open_external_url(&format!("https://bgm.tv/subject/{}", s.id));
+                        }
+                    });
                 }),
             ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::keys(["ArrowLeft", "ArrowRight"])
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |ctx, _, cx| {
                     let is_left = ctx.key == "ArrowLeft";
                     let _ = self_for_page.update(cx, |this, cx| {
+                        let total = this.results.as_ref().map(|r| r.total as usize).unwrap_or(0);
+                        let total_pages = compute_total_pages(total, SEARCH_PAGE_LIMIT);
                         this.change_page(is_left, total_pages, cx);
                     });
                 }),
@@ -365,9 +390,10 @@ impl SearchPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("ArrowUp")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_up.update(cx, |this, cx| {
+                        let len = this.results.as_ref().map_or(0, |r| r.data.len());
                         this.move_focus(-1, len, cx);
                     });
                 }),
@@ -375,9 +401,10 @@ impl SearchPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("ArrowDown")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_down.update(cx, |this, cx| {
+                        let len = this.results.as_ref().map_or(0, |r| r.data.len());
                         this.move_focus(1, len, cx);
                     });
                 }),
@@ -385,14 +412,16 @@ impl SearchPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(false)
-                    .when(move |_| len > 0),
+                    .when(move |_| has_results),
                 Rc::new(move |_, _, cx| {
-                    if let Some(s) = subjects_for_enter.get(focused_index) {
-                        let sid = s.id as i64;
-                        app_for_enter.update(cx, |state, cx| {
-                            state.open_subject_detail(sid, cx);
-                        });
-                    }
+                    let _ = self_for_enter.update(cx, |this, cx| {
+                        if let Some(s) = this.results.as_ref().and_then(|r| r.data.get(this.focused_index)) {
+                            let sid = s.id as i64;
+                            this.app_state.update(cx, |state, cx| {
+                                state.open_subject_detail(sid, cx);
+                            });
+                        }
+                    });
                 }),
             ),
         ];
@@ -473,11 +502,12 @@ impl SearchCopyHelper for AppState {
 
 impl Render for SearchPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_with_app_state(cx);
+        if self.dirty {
+            self.sync_with_app_state(cx);
+        }
         self.sync_shortcuts(cx);
 
-        let keyword = self.app_state.read(cx).route_params().search_query.clone();
-        if keyword.is_empty() {
+        if self.app_state.read(cx).route_params().search_query.is_empty() {
             return self.render_empty_state("输入关键词开始搜索");
         }
         if let Some(ref err) = self.error
@@ -608,5 +638,26 @@ mod tests {
         assert_eq!(wrap_focus_index(4, 1, 5), 0);
         assert_eq!(wrap_focus_index(2, 1, 5), 3);
         assert_eq!(wrap_focus_index(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn search_shortcut_key_dirty_check() {
+        let a = SearchShortcutKey {
+            blocked: false,
+            overlay_open: false,
+            has_results: true,
+        };
+        let b = SearchShortcutKey {
+            blocked: false,
+            overlay_open: false,
+            has_results: true,
+        };
+        let c = SearchShortcutKey {
+            blocked: false,
+            overlay_open: true,
+            has_results: true,
+        };
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

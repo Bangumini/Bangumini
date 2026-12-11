@@ -137,10 +137,10 @@ impl SettingsPage {
         let shortcut_recorder = cx.new(|cx| ShortcutRecorder::new(app_state.clone(), cx));
 
         cx.observe(&app_state, |this, state_ent, cx| {
-            let route = state_ent.read(cx).route().clone();
-            if route != Route::Settings {
+            if *state_ent.read(cx).route() != Route::Settings {
                 this.shortcut_recorder
                     .update(cx, |rec, cx| rec.stop_if_recording(cx));
+                return;
             }
             cx.notify();
         })
