@@ -2226,7 +2226,9 @@ impl CollectionsPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(false)
-                    .when(move |_| has_items),
+                    .with_alt(false)
+                    .with_shift(false)
+                    .when(move |ctx| has_items && !ctx.is_held),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_enter.update(cx, |this, cx| {
                         let (paged, _, _, _) = this.current_paged_items(cx);

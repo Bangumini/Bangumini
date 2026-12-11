@@ -600,7 +600,9 @@ impl CalendarPage {
 
         let bindings = vec![
             GpuiShortcutBinding::new(
-                ShortcutSpec::key("Enter").with_mod(true),
+                ShortcutSpec::key("Enter")
+                    .with_mod(true)
+                    .when(move |_| item_count > 0),
                 Rc::new(move |_, _, cx| {
                     if let Some(ref item) = item_copy {
                         let copied = get_subject_title_for_copy(&item.raw_title, copy_with_season);
@@ -662,7 +664,8 @@ impl CalendarPage {
                 ShortcutSpec::key("Enter")
                     .with_mod(false)
                     .with_alt(false)
-                    .when(move |_| item_count > 0),
+                    .with_shift(false)
+                    .when(move |ctx| item_count > 0 && !ctx.is_held),
                 Rc::new(move |_, _, cx| {
                     if let Some(ref item) = item_enter {
                         let sid = item.id as i64;

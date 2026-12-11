@@ -711,30 +711,29 @@ impl Render for AiringOffsetSyncSettings {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(px(4.0))
                     .cursor_pointer()
+                    .text_color(RaycastTokens::fg_tertiary())
+                    .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         cx.stop_propagation();
                         this.toggle_expanded(cx);
                     }))
-                    .child(
-                        Label::new("同步")
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(RaycastTokens::fg_tertiary()),
-                    )
+                    .child(div().text_xs().font_semibold().child("同步"))
                     .child(
                         div().flex_1().min_w_0().overflow_hidden().child(
-                            Label::new(summary)
+                            div()
                                 .text_xs()
-                                .text_color(RaycastTokens::fg_tertiary())
-                                .truncate(),
+                                .truncate()
+                                .child(SharedString::from(summary)),
                         ),
                     )
                     .child(
                         Icon::default()
                             .data(CHEVRON_DOWN_SVG)
                             .size(px(14.0))
-                            .text_color(RaycastTokens::fg_tertiary())
                             .rotate(radians(if expanded { std::f32::consts::PI } else { 0.0 })),
                     ),
             )

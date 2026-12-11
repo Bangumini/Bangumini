@@ -372,24 +372,21 @@ impl SettingsPage {
             .px_4()
             .py_3()
             .cursor_pointer()
+            .text_color(RaycastTokens::fg_tertiary())
+            .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
             .on_click(cx.listener(move |this, _, _window, cx| {
                 cx.stop_propagation();
                 this.toggle_section(key, cx);
             }))
-            .child(
-                Label::new(title)
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(RaycastTokens::fg_tertiary()),
-            );
+            .child(div().text_xs().font_semibold().child(title));
 
         if let Some(sum) = summary {
             header = header.child(
                 div().flex_1().min_w_0().overflow_hidden().child(
-                    Label::new(sum)
+                    div()
                         .text_xs()
-                        .text_color(RaycastTokens::fg_tertiary())
-                        .truncate(),
+                        .truncate()
+                        .child(gpui_kit::SharedString::from(sum)),
                 ),
             );
         } else {
@@ -400,12 +397,12 @@ impl SettingsPage {
             Icon::default()
                 .data(CHEVRON_DOWN_SVG)
                 .size(px(14.0))
-                .text_color(RaycastTokens::fg_tertiary())
                 .rotate(radians(if expanded { std::f32::consts::PI } else { 0.0 })),
         );
 
         let mut card = v_flex()
             .rounded(RADIUS_CARD)
+            .overflow_hidden()
             .border_1()
             .border_color(RaycastTokens::line())
             .bg(RaycastTokens::panel_translucent())
@@ -485,16 +482,19 @@ impl Render for SettingsPage {
             list = list.child(
                 div()
                     .id("settings-back-login")
+                    .self_start()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
                     .cursor_pointer()
+                    .text_xs()
+                    .text_color(RaycastTokens::fg_tertiary())
+                    .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
                     .on_click(move |_, _window, cx| {
                         cx.stop_propagation();
                         app_for_login.update(cx, |s, cx| s.navigate_tab(Route::Login, cx));
                     })
-                    .child(
-                        Label::new("← 返回登录")
-                            .text_xs()
-                            .text_color(RaycastTokens::fg_tertiary()),
-                    ),
+                    .child("← 返回登录"),
             );
         }
 
@@ -586,18 +586,19 @@ impl Render for SettingsPage {
                 .child(
                     div()
                         .id("settings-dev-token-link")
+                        .px_1()
+                        .rounded(px(4.0))
                         .cursor_pointer()
+                        .text_xs()
+                        .text_color(RaycastTokens::accent())
+                        .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
                         .on_click(move |_, _window, cx| {
                             cx.stop_propagation();
                             let _ = app_for_dev_url
                                 .read(cx)
                                 .open_external_url(ACCESS_TOKEN_URL);
                         })
-                        .child(
-                            Label::new("Bangumi 开发者工具")
-                                .text_xs()
-                                .text_color(RaycastTokens::accent()),
-                        ),
+                        .child("Bangumi 开发者工具"),
                 )
                 .child(
                     Label::new("生成")
@@ -883,7 +884,14 @@ impl Render for SettingsPage {
             update_body = update_body.child(
                 div()
                     .id("settings-clear-skipped-update")
+                    .self_start()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
                     .cursor_pointer()
+                    .text_xs()
+                    .text_color(RaycastTokens::fg_tertiary())
+                    .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
                     .on_click(move |_, _window, cx| {
                         cx.stop_propagation();
                         app_for_clear_skip.update(cx, |s, cx| {
@@ -891,11 +899,9 @@ impl Render for SettingsPage {
                             cx.notify();
                         });
                     })
-                    .child(
-                        Label::new(format!("已跳过 v{skipped} 的自动提醒，点击恢复"))
-                            .text_xs()
-                            .text_color(RaycastTokens::fg_tertiary()),
-                    ),
+                    .child(gpui_kit::SharedString::from(format!(
+                        "已跳过 v{skipped} 的自动提醒，点击恢复"
+                    ))),
             );
         }
 
@@ -1089,22 +1095,19 @@ impl Render for SettingsPage {
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
                         .cursor_pointer()
+                        .text_xs()
+                        .text_color(RaycastTokens::fg_secondary())
+                        .hover(|s| s.text_color(RaycastTokens::accent()).bg(RaycastTokens::hover()))
                         .on_click(move |_, _window, cx| {
                             cx.stop_propagation();
                             let _ = app_for_repo.read(cx).open_external_url(REPO_URL);
                         })
-                        .child(
-                            Label::new("Bangumini")
-                                .text_xs()
-                                .text_color(RaycastTokens::fg_secondary()),
-                        )
-                        .child(
-                            Icon::default()
-                                .data(EXTERNAL_ICON_SVG)
-                                .size(px(14.0))
-                                .text_color(RaycastTokens::fg_tertiary()),
-                        ),
+                        .child("Bangumini")
+                        .child(Icon::default().data(EXTERNAL_ICON_SVG).size(px(14.0))),
                 ),
         );
 

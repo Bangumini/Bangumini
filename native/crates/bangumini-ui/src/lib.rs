@@ -51,6 +51,13 @@ struct ShellShortcutKey {
     in_main_layout: bool,
 }
 
+fn should_reset_focus_on_route_change(prev: &Route, next: &Route) -> bool {
+    matches!(
+        next,
+        Route::Settings | Route::Login | Route::SubjectDetail(_)
+    ) && next != prev
+}
+
 /// 根视图：统筹全局服务状态、路由切换、全局键盘分发与浮层容器。
 pub struct BanguminiRootView {
     app_state: Entity<AppState>,
@@ -111,8 +118,9 @@ impl BanguminiRootView {
 
         cx.observe_in(&app_state, window, |this, state_ent, window, cx| {
             let next_route = state_ent.read(cx).route().clone();
-            if next_route == Route::Settings && this.last_route != Route::Settings {
-                // Settings 页会卸载顶部 search_input，避免保留失效焦点导致后续按键额外触发 Window::refresh
+            if should_reset_focus_on_route_change(&this.last_route, &next_route) {
+                // Settings / Login / SubjectDetail 会卸载顶部 search_input（或切换详情页内的 AiringOffsetControl），
+                // 避免保留失效焦点导致后续 Backspace/Esc 被误判为输入框内或额外触发 Window::refresh
                 this.focus_handle.focus(window, cx);
             }
             this.last_route = next_route;
@@ -625,5 +633,42 @@ impl Render for BanguminiRootView {
                 this.dispatch_key_phase(event, KeyPhase::Bubble, window, cx);
             }))
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_focus_resets_when_entering_unmounted_input_routes_or_switching_detail() {
+        assert!(should_reset_focus_on_route_change(
+            &Route::Collections,
+            &Route::SubjectDetail(101)
+        ));
+        assert!(should_reset_focus_on_route_change(
+            &Route::SubjectDetail(101),
+            &Route::SubjectDetail(202)
+        ));
+        assert!(!should_reset_focus_on_route_change(
+            &Route::SubjectDetail(101),
+            &Route::SubjectDetail(101)
+        ));
+        assert!(should_reset_focus_on_route_change(
+            &Route::Collections,
+            &Route::Settings
+        ));
+        assert!(!should_reset_focus_on_route_change(
+            &Route::Settings,
+            &Route::Settings
+        ));
+        assert!(should_reset_focus_on_route_change(
+            &Route::Settings,
+            &Route::Login
+        ));
+        assert!(!should_reset_focus_on_route_change(
+            &Route::SubjectDetail(101),
+            &Route::Collections
+        ));
     }
 }

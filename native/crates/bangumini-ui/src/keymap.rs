@@ -807,4 +807,119 @@ mod tests {
         dispatch_key(&reg.borrow(), &alt_ctx);
         assert_eq!(nav_hits.get(), 1);
     }
+
+    #[test]
+    fn enter_open_detail_ignores_is_held_and_extra_modifiers() {
+        let reg = Rc::new(RefCell::new(TestRegistry::new()));
+        let open_hits = Rc::new(Cell::new(0usize));
+        let copy_hits = Rc::new(Cell::new(0usize));
+        let has_items = Rc::new(Cell::new(true));
+
+        let mut page_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let open = open_hits.clone();
+            let copy = copy_hits.clone();
+            let items_for_copy = has_items.clone();
+            let items_for_open = has_items.clone();
+            page_handle.sync(
+                vec![
+                    ShortcutBinding::new(
+                        ShortcutSpec::key("Enter")
+                            .with_mod(true)
+                            .when(move |_| items_for_copy.get()),
+                        Rc::new(move |_| copy.set(copy.get() + 1)),
+                    ),
+                    ShortcutBinding::new(
+                        ShortcutSpec::key("Enter")
+                            .with_mod(false)
+                            .with_alt(false)
+                            .with_shift(false)
+                            .when(move |ctx| items_for_open.get() && !ctx.is_held),
+                        Rc::new(move |_| open.set(open.get() + 1)),
+                    ),
+                ],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_PAGE,
+                },
+            );
+        }
+
+        let fresh_enter = ShortcutContext::from_gpui_event(
+            &KeyDownEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        dispatch_key(&reg.borrow(), &fresh_enter);
+        assert_eq!((open_hits.get(), copy_hits.get()), (1, 0));
+
+        // Held repeat Enter must be ignored
+        let held_enter = ShortcutContext::from_gpui_event(
+            &KeyDownEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        dispatch_key(&reg.borrow(), &held_enter);
+        assert_eq!((open_hits.get(), copy_hits.get()), (1, 0));
+
+        // Shift+Enter / Alt+Enter must not trigger open-detail
+        let shift_enter = ShortcutContext::from_gpui_event(
+            &KeyDownEvent {
+                keystroke: Keystroke::parse("shift-enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        let alt_enter = ShortcutContext::from_gpui_event(
+            &KeyDownEvent {
+                keystroke: Keystroke::parse("alt-enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        dispatch_key(&reg.borrow(), &shift_enter);
+        dispatch_key(&reg.borrow(), &alt_enter);
+        assert_eq!((open_hits.get(), copy_hits.get()), (1, 0));
+
+        // Ctrl+Enter triggers copy when items exist, and is ignored when list is empty
+        let ctrl_enter = ShortcutContext::from_gpui_event(
+            &KeyDownEvent {
+                keystroke: Keystroke::parse("ctrl-enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        dispatch_key(&reg.borrow(), &ctrl_enter);
+        assert_eq!((open_hits.get(), copy_hits.get()), (1, 1));
+
+        has_items.set(false);
+        dispatch_key(&reg.borrow(), &fresh_enter);
+        dispatch_key(&reg.borrow(), &ctrl_enter);
+        assert_eq!((open_hits.get(), copy_hits.get()), (1, 1));
+    }
 }

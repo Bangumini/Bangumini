@@ -412,7 +412,9 @@ impl SearchPage {
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(false)
-                    .when(move |_| has_results),
+                    .with_alt(false)
+                    .with_shift(false)
+                    .when(move |ctx| has_results && !ctx.is_held),
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_enter.update(cx, |this, cx| {
                         if let Some(s) = this.results.as_ref().and_then(|r| r.data.get(this.focused_index)) {
