@@ -17,8 +17,7 @@ use bangumini_core::domain::airing_offset::{AiringOffsets, apply_calendar_airing
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
 use bangumini_core::domain::sort_collections::{get_today_bangumi_weekday, weekday_cn};
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
-use bangumini_core::models::{CalendarItem, CollectionType, SubjectSmall};
-use bangumini_core::queue::get_optimistic_collection_patch_for_subject;
+use bangumini_core::models::{CalendarItem, SubjectSmall};
 use bangumini_core::traits::ToastRequest;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -151,16 +150,85 @@ fn subject_display_title(s: &SubjectSmall) -> &str {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct DisplayedRowMeta {
     id: u64,
     raw_title: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CalendarShortcutKey {
+    item_count: usize,
+    focused_index: usize,
+    focused_item: Option<DisplayedRowMeta>,
+    current_day: u8,
+    is_filtering: bool,
+    today: u8,
+    copy_with_season: bool,
+}
+
+struct CachedCalendarFilter {
+    projection_revision: u64,
+    filter_text: String,
+    filter_weekday: Option<u8>,
+    groups: Vec<(u8, Vec<usize>)>,
+    total: usize,
+}
+
+fn filter_calendar_groups_memoized(
+    flat_items: &[CalendarItemEntry],
+    keyword_cache: &mut HashMap<u64, Vec<String>>,
+    filter_text: &str,
+    filter_weekday: Option<u8>,
+) -> (Vec<(u8, Vec<usize>)>, usize) {
+    let lower = filter_text.to_lowercase();
+    let mut grouped: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    let mut total = 0usize;
+
+    for (idx, entry) in flat_items.iter().enumerate() {
+        if let Some(target_day) = filter_weekday
+            && entry.weekday != target_day
+        {
+            continue;
+        }
+        if !lower.is_empty() {
+            let s = &entry.subject;
+            let direct_hit = s.name_cn.to_lowercase().contains(&lower)
+                || s.name.to_lowercase().contains(&lower);
+            if !direct_hit {
+                let keywords = keyword_cache.entry(s.id).or_insert_with(|| {
+                    build_subject_keywords(
+                        (!s.name_cn.is_empty()).then_some(s.name_cn.as_str()),
+                        (!s.name.is_empty()).then_some(s.name.as_str()),
+                    )
+                    .into_iter()
+                    .map(|k| k.to_lowercase())
+                    .collect()
+                });
+                if !keywords.iter().any(|k| k.contains(&lower)) {
+                    continue;
+                }
+            }
+        }
+        grouped.entry(entry.weekday).or_default().push(idx);
+        total += 1;
+    }
+
+    (grouped.into_iter().collect(), total)
 }
 
 /// 每日放送日历页面。
 pub struct CalendarPage {
     app_state: Entity<AppState>,
     raw_calendar: Option<Vec<CalendarItem>>,
+    cached_offsets: AiringOffsets,
+    projected_calendar: Vec<CalendarItem>,
+    flat_items: Vec<CalendarItemEntry>,
+    projection_dirty: bool,
+    projection_revision: u64,
+    keyword_cache: HashMap<u64, Vec<String>>,
+    filtered_cache: Option<CachedCalendarFilter>,
+
     is_loading: bool,
     load_error: Option<String>,
     last_fetched_at_ms: i64,
@@ -171,10 +239,10 @@ pub struct CalendarPage {
     scroll_handle: ScrollHandle,
     rendered_child_indices: Vec<usize>,
 
-    col_type_map: HashMap<u64, CollectionType>,
-    last_col_map_key: (String, usize),
+    dirty_on_activate: bool,
     last_route: Route,
     last_filter_scope: (String, Option<u8>),
+    last_shortcut_key: Option<CalendarShortcutKey>,
 
     shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
@@ -184,8 +252,14 @@ impl CalendarPage {
         let keymap = app_state.read(cx).keymap().clone();
         let shortcut_handle = ShortcutRegistrationHandle::new(keymap);
         let today = get_today_bangumi_weekday();
-        let initial_route = app_state.read(cx).route().clone();
-        let initial_params = app_state.read(cx).route_params().clone();
+        let (initial_route, initial_params, initial_offsets) = {
+            let state = app_state.read(cx);
+            (
+                state.route().clone(),
+                state.route_params().clone(),
+                state.airing_offsets().clone(),
+            )
+        };
 
         cx.observe(&app_state, |this, app_state, cx| {
             this.handle_app_state_change(&app_state, cx);
@@ -195,6 +269,13 @@ impl CalendarPage {
         let mut page = Self {
             app_state,
             raw_calendar: None,
+            cached_offsets: initial_offsets,
+            projected_calendar: Vec::new(),
+            flat_items: Vec::new(),
+            projection_dirty: false,
+            projection_revision: 0,
+            keyword_cache: HashMap::new(),
+            filtered_cache: None,
             is_loading: false,
             load_error: None,
             last_fetched_at_ms: 0,
@@ -203,65 +284,117 @@ impl CalendarPage {
             focused_index: 0,
             scroll_handle: ScrollHandle::new(),
             rendered_child_indices: Vec::new(),
-            col_type_map: HashMap::new(),
-            last_col_map_key: (String::new(), 0),
+            dirty_on_activate: initial_route != Route::Calendar,
             last_route: initial_route.clone(),
             last_filter_scope: (
                 initial_params.calendar_filter,
                 initial_params.calendar_weekday,
             ),
+            last_shortcut_key: None,
             shortcut_handle,
         };
 
         if initial_route == Route::Calendar {
-            page.refresh_collection_status_map(cx);
             page.ensure_calendar_loaded(cx);
         }
 
         page
     }
 
-    fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let (route, params, cal_mem, uname, queue_len) = {
-            let state = app_state.read(cx);
-            (
-                state.route().clone(),
-                state.route_params().clone(),
-                state.calendar_memory().cloned(),
-                state.username().to_string(),
-                state.queue_snapshot().len(),
-            )
-        };
-
-        if let Some(mem) = cal_mem
-            && self.raw_calendar.as_ref() != Some(&mem)
-        {
-            self.raw_calendar = Some(mem);
-            self.load_error = None;
+    fn set_raw_calendar(&mut self, cal: Vec<CalendarItem>) {
+        if self.raw_calendar.as_deref() == Some(cal.as_slice()) {
+            return;
         }
+        self.raw_calendar = Some(cal);
+        self.load_error = None;
+        self.projection_dirty = true;
+        self.keyword_cache.clear();
+        self.filtered_cache = None;
+    }
 
-        let entering_calendar = route == Route::Calendar && self.last_route != Route::Calendar;
-        let returning_from_detail = matches!(self.last_route, Route::SubjectDetail(_));
-        self.last_route = route.clone();
+    fn ensure_projection_current(&mut self, cx: &App) {
+        let Some(ref raw_cal) = self.raw_calendar else {
+            return;
+        };
+        let offsets_changed = self.app_state.read(cx).airing_offsets() != &self.cached_offsets;
+        if !self.projection_dirty && !offsets_changed {
+            return;
+        }
+        if offsets_changed {
+            self.cached_offsets = self.app_state.read(cx).airing_offsets().clone();
+        }
+        self.projected_calendar = apply_calendar_airing_offsets(raw_cal, &self.cached_offsets);
+        self.flat_items = build_calendar_flat_items(&self.projected_calendar);
+        self.projection_dirty = false;
+        self.projection_revision = self.projection_revision.wrapping_add(1);
+        self.filtered_cache = None;
+    }
+
+    fn ensure_filtered_cache(&mut self, filter_text: &str, filter_weekday: Option<u8>) {
+        let up_to_date = self.filtered_cache.as_ref().is_some_and(|c| {
+            c.projection_revision == self.projection_revision
+                && c.filter_text == filter_text
+                && c.filter_weekday == filter_weekday
+        });
+        if up_to_date {
+            return;
+        }
+        let (groups, total) = filter_calendar_groups_memoized(
+            &self.flat_items,
+            &mut self.keyword_cache,
+            filter_text,
+            filter_weekday,
+        );
+        self.filtered_cache = Some(CachedCalendarFilter {
+            projection_revision: self.projection_revision,
+            filter_text: filter_text.to_string(),
+            filter_weekday,
+            groups,
+            total,
+        });
+    }
+
+    fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
+        let route = app_state.read(cx).route().clone();
 
         if route != Route::Calendar {
-            self.shortcut_handle.unregister();
+            if self.last_route == Route::Calendar && self.last_shortcut_key.take().is_some() {
+                self.shortcut_handle.unregister();
+            }
+            self.last_route = route;
+            self.dirty_on_activate = true;
             return;
         }
 
-        if entering_calendar {
-            if !returning_from_detail {
-                self.current_day = get_today_bangumi_weekday();
-                self.focused_index = 0;
-                self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        let entering_calendar = self.last_route != Route::Calendar;
+        let returning_from_detail = matches!(self.last_route, Route::SubjectDetail(_));
+        self.last_route = route;
+        self.dirty_on_activate = false;
+
+        let next_scope = {
+            let state = app_state.read(cx);
+            if let Some(mem) = state.calendar_memory()
+                && self.raw_calendar.as_deref() != Some(mem.as_slice())
+            {
+                self.set_raw_calendar(mem.clone());
             }
-            self.refresh_collection_status_map(cx);
+            let params = state.route_params();
+            (params.calendar_filter.clone(), params.calendar_weekday)
+        };
+
+        if entering_calendar || self.dirty_on_activate {
+            self.dirty_on_activate = false;
+            if entering_calendar && !returning_from_detail {
+                let today = get_today_bangumi_weekday();
+                if self.current_day != today {
+                    self.current_day = today;
+                    self.focused_index = 0;
+                    self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                }
+            }
             self.ensure_calendar_loaded(cx);
-        } else if self.last_col_map_key != (uname, queue_len) {
-            self.refresh_collection_status_map(cx);
         }
 
-        let next_scope = (params.calendar_filter, params.calendar_weekday);
         if self.last_filter_scope != next_scope {
             self.last_filter_scope = next_scope;
             self.focused_index = 0;
@@ -271,55 +404,13 @@ impl CalendarPage {
         cx.notify();
     }
 
-    fn refresh_collection_status_map(&mut self, cx: &App) {
-        let state = self.app_state.read(cx);
-        let uname = state.username().to_string();
-        let queue = state.queue_snapshot();
-        self.last_col_map_key = (uname.clone(), queue.len());
-
-        let mut map = HashMap::new();
-        if !uname.is_empty()
-            && let Ok(cols) = state.db().read_all_cached_collections(&uname)
-        {
-            for col in cols {
-                map.entry(col.subject_id).or_insert(col.collection_type);
-            }
-        }
-        for page in state.collections_memory().values() {
-            for col in &page.data {
-                map.insert(col.subject_id, col.collection_type);
-            }
-        }
-        for (&sid, _) in map.clone().iter() {
-            if let Some(patch) = get_optimistic_collection_patch_for_subject(sid, queue)
-                && let Some(ctype) = patch.collection_type
-            {
-                map.insert(sid, ctype);
-            }
-        }
-        self.col_type_map = map;
-    }
-
     fn ensure_calendar_loaded(&mut self, cx: &mut Context<Self>) {
         let now = current_time_ms();
-        let (mem_cal, db) = {
-            let state = self.app_state.read(cx);
-            (state.calendar_memory().cloned(), state.db().clone())
-        };
 
-        if self.raw_calendar.is_none() {
-            if let Some(cal) = mem_cal {
-                self.raw_calendar = Some(cal);
-                self.load_error = None;
-            } else if let Ok(Some(cached)) =
-                db.read_cached_value_entry::<Vec<CalendarItem>>(CALENDAR_CACHE_KEY)
-            {
-                self.raw_calendar = Some(cached.payload.clone());
-                self.load_error = None;
-                self.app_state.update(cx, |s, cx| {
-                    s.set_calendar_memory(cached.payload, cx);
-                });
-            }
+        if self.raw_calendar.is_none()
+            && let Some(mem_cal) = self.app_state.read(cx).calendar_memory().cloned()
+        {
+            self.set_raw_calendar(mem_cal);
         }
 
         let should_refresh =
@@ -350,6 +441,32 @@ impl CalendarPage {
         let had_data = self.raw_calendar.is_some();
 
         cx.spawn(async move |weak, cx| {
+            let mut has_data = had_data;
+            if !has_data {
+                let db_cache = db.clone();
+                let cached = runtime
+                    .spawn(async move {
+                        db_cache
+                            .read_cached_value_entry::<Vec<CalendarItem>>(CALENDAR_CACHE_KEY)
+                            .ok()
+                            .flatten()
+                            .map(|entry| entry.payload)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(cal) = cached {
+                    has_data = true;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.raw_calendar.is_none() {
+                            this.set_raw_calendar(cal);
+                            this.is_loading = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+
             let res = runtime
                 .spawn(async move {
                     let _guard = stale_refresh.begin_cache_refresh(CALENDAR_CACHE_KEY);
@@ -366,7 +483,7 @@ impl CalendarPage {
                             Ok(data)
                         }
                         Err(err) => {
-                            if !had_data
+                            if !has_data
                                 && let Ok(Some(stale)) = db
                                     .read_cached_value_entry_allow_stale::<Vec<CalendarItem>>(
                                         CALENDAR_CACHE_KEY,
@@ -383,15 +500,19 @@ impl CalendarPage {
             let _ = weak.update(cx, |this, cx| {
                 this.fetch_in_flight = false;
                 this.is_loading = false;
+                let mut should_notify = true;
                 match res {
                     Ok(Ok(data)) => {
                         this.last_fetched_at_ms = current_time_ms();
                         this.load_error = None;
-                        if this.raw_calendar.as_ref() != Some(&data) {
-                            this.raw_calendar = Some(data.clone());
+                        if this.raw_calendar.as_deref() != Some(data.as_slice()) {
+                            this.set_raw_calendar(data.clone());
                             this.app_state.update(cx, |s, cx| {
                                 s.set_calendar_memory(data, cx);
                             });
+                            if this.last_route == Route::Calendar {
+                                should_notify = false;
+                            }
                         }
                     }
                     Ok(Err(err)) => {
@@ -401,7 +522,9 @@ impl CalendarPage {
                         this.load_error = Some(join_err.to_string());
                     }
                 }
-                cx.notify();
+                if should_notify {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -437,12 +560,27 @@ impl CalendarPage {
         cx: &mut Context<Self>,
     ) {
         if !is_active_route {
-            self.shortcut_handle.unregister();
+            if self.last_shortcut_key.take().is_some() {
+                self.shortcut_handle.unregister();
+            }
             return;
         }
 
         let item_count = items.len();
         let focused_item = items.get(self.focused_index).cloned();
+        let next_key = CalendarShortcutKey {
+            item_count,
+            focused_index: self.focused_index,
+            focused_item: focused_item.clone(),
+            current_day: self.current_day,
+            is_filtering,
+            today,
+            copy_with_season,
+        };
+        if self.last_shortcut_key.as_ref() == Some(&next_key) {
+            return;
+        }
+        self.last_shortcut_key = Some(next_key);
 
         let state_copy = self.app_state.clone();
         let item_copy = focused_item.clone();
@@ -562,7 +700,6 @@ impl CalendarPage {
         subject: &SubjectSmall,
         idx: usize,
         size: SubjectRowSize,
-        airing_offsets: &AiringOffsets,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = subject_display_title(subject).to_string();
@@ -572,8 +709,9 @@ impl CalendarPage {
             None
         };
         let cover_url = get_preferred_subject_cover_url(&subject.images).map(str::to_string);
-        let offset = airing_offsets.get(&subject.id).copied().unwrap_or(0);
+        let offset = self.cached_offsets.get(&subject.id).copied().unwrap_or(0);
         let score = subject.rating.as_ref().map(|r| r.score).unwrap_or(0.0);
+        let collection_status = self.app_state.read(cx).collection_status(subject.id);
 
         let weak_click = cx.entity().downgrade();
         let state_dbl = self.app_state.clone();
@@ -601,7 +739,7 @@ impl CalendarPage {
                 });
             });
 
-        if let Some(ctype) = self.col_type_map.get(&subject.id) {
+        if let Some(ctype) = collection_status {
             row = row.accessory(subject_tag(ctype.label()));
         }
 
@@ -673,14 +811,13 @@ impl CalendarPage {
 impl Render for CalendarPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = get_today_bangumi_weekday();
-        let (is_active_route, filter_text, filter_weekday, airing_offsets, copy_with_season) = {
+        let (is_active_route, filter_text, filter_weekday, copy_with_season) = {
             let state = self.app_state.read(cx);
             let params = state.route_params();
             (
                 *state.route() == Route::Calendar,
                 params.calendar_filter.clone(),
                 params.calendar_weekday,
-                state.airing_offsets().clone(),
                 state.config().general.copy_title_with_season,
             )
         };
@@ -698,33 +835,22 @@ impl Render for CalendarPage {
                 .into_any_element();
         }
 
-        if let Some(err) = self.load_error.clone()
+        if let Some(ref err) = self.load_error
             && self.raw_calendar.is_none()
         {
+            let err_msg = err.clone();
             self.sync_shortcuts(&[], is_filtering, today, copy_with_season, is_active_route, cx);
             return div()
                 .p_4()
                 .child(
-                    Label::new(format!("加载出错: {err}"))
+                    Label::new(format!("加载出错: {err_msg}"))
                         .text_xs()
                         .text_color(RaycastTokens::danger()),
                 )
                 .into_any_element();
         }
 
-        let Some(ref raw_cal) = self.raw_calendar else {
-            self.sync_shortcuts(&[], is_filtering, today, copy_with_season, is_active_route, cx);
-            return div()
-                .p_4()
-                .child(
-                    Label::new("暂无放送数据")
-                        .text_xs()
-                        .text_color(RaycastTokens::fg_tertiary()),
-                )
-                .into_any_element();
-        };
-
-        if raw_cal.is_empty() {
+        if self.raw_calendar.as_ref().is_none_or(Vec::is_empty) {
             self.sync_shortcuts(&[], is_filtering, today, copy_with_season, is_active_route, cx);
             return div()
                 .p_4()
@@ -736,7 +862,10 @@ impl Render for CalendarPage {
                 .into_any_element();
         }
 
-        let calendar = apply_calendar_airing_offsets(raw_cal, &airing_offsets);
+        self.ensure_projection_current(cx);
+        if is_filtering {
+            self.ensure_filtered_cache(&filter_text, filter_weekday);
+        }
 
         let mut scroll_area = div()
             .id("calendar-scroll-list")
@@ -749,7 +878,7 @@ impl Render for CalendarPage {
             .gap_0p5();
 
         let mut child_count = 0usize;
-        self.rendered_child_indices.clear();
+        let mut next_child_indices = Vec::new();
         let mut displayed_meta: Vec<DisplayedRowMeta> = Vec::new();
 
         if self.load_error.is_some() {
@@ -764,9 +893,11 @@ impl Render for CalendarPage {
         }
 
         if is_filtering {
-            let all_items = build_calendar_flat_items(&calendar);
-            let filtered = filter_calendar_items(&all_items, &filter_text, filter_weekday);
-            self.focused_index = clamp_focus_index(self.focused_index, filtered.len());
+            let total_filtered = self
+                .filtered_cache
+                .as_ref()
+                .map_or(0, |cached| cached.total);
+            self.focused_index = clamp_focus_index(self.focused_index, total_filtered);
 
             let mut summary_parts = vec!["筛选".to_string()];
             if !filter_text.is_empty() {
@@ -775,7 +906,7 @@ impl Render for CalendarPage {
             if let Some(wd) = filter_weekday {
                 summary_parts.push(weekday_cn(wd).to_string());
             }
-            summary_parts.push(format!("共 {} 条", filtered.len()));
+            summary_parts.push(format!("共 {total_filtered} 条"));
 
             scroll_area = scroll_area.child(
                 div().mb_2().px_1().child(
@@ -786,7 +917,7 @@ impl Render for CalendarPage {
             );
             child_count += 1;
 
-            if filtered.is_empty() {
+            if total_filtered == 0 {
                 scroll_area = scroll_area.child(
                     div().px_1().child(
                         Label::new("无匹配条目")
@@ -794,10 +925,9 @@ impl Render for CalendarPage {
                             .text_color(RaycastTokens::fg_tertiary()),
                     ),
                 );
-            } else {
-                let groups = group_calendar_items_by_weekday(&filtered);
+            } else if let Some(ref cached) = self.filtered_cache {
                 let mut flat_idx = 0usize;
-                for (weekday, items) in groups {
+                for (weekday, indices) in &cached.groups {
                     scroll_area = scroll_area.child(
                         h_flex()
                             .items_center()
@@ -806,33 +936,27 @@ impl Render for CalendarPage {
                             .mb_1()
                             .px_2p5()
                             .child(
-                                Label::new(weekday_cn(weekday))
+                                Label::new(weekday_cn(*weekday))
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(RaycastTokens::fg_tertiary()),
                             )
                             .child(
-                                Label::new(format!("共 {} 部", items.len()))
+                                Label::new(format!("共 {} 部", indices.len()))
                                     .text_xs()
                                     .text_color(RaycastTokens::fg_tertiary()),
                             ),
                     );
                     child_count += 1;
 
-                    for entry in &items {
-                        let s = &entry.subject;
+                    for &entry_idx in indices {
+                        let s = &self.flat_items[entry_idx].subject;
                         displayed_meta.push(DisplayedRowMeta {
                             id: s.id,
                             raw_title: subject_display_title(s).to_string(),
                         });
-                        let row = self.build_subject_row(
-                            s,
-                            flat_idx,
-                            SubjectRowSize::Sm,
-                            &airing_offsets,
-                            cx,
-                        );
-                        self.rendered_child_indices.push(child_count);
+                        let row = self.build_subject_row(s, flat_idx, SubjectRowSize::Sm, cx);
+                        next_child_indices.push(child_count);
                         scroll_area = scroll_area.child(row);
                         child_count += 1;
                         flat_idx += 1;
@@ -840,13 +964,14 @@ impl Render for CalendarPage {
                 }
             }
         } else {
-            let current_day_data = calendar.iter().find(|d| d.weekday.id == self.current_day);
-            let is_today = self.current_day == today;
-            let day_items: &[SubjectSmall] = current_day_data
-                .map(|d| d.items.as_slice())
-                .unwrap_or(&[]);
-            self.focused_index = clamp_focus_index(self.focused_index, day_items.len());
+            let current_day_data = self
+                .projected_calendar
+                .iter()
+                .find(|d| d.weekday.id == self.current_day);
+            let day_len = current_day_data.map_or(0, |d| d.items.len());
+            self.focused_index = clamp_focus_index(self.focused_index, day_len);
 
+            let is_today = self.current_day == today;
             let day_title = if is_today {
                 format!("{} · 今天", weekday_cn(self.current_day))
             } else {
@@ -906,7 +1031,20 @@ impl Render for CalendarPage {
             scroll_area = scroll_area.child(header_row);
             child_count += 1;
 
-            if day_items.is_empty() {
+            if let Some(day_data) = current_day_data
+                && !day_data.items.is_empty()
+            {
+                for (idx, s) in day_data.items.iter().enumerate() {
+                    displayed_meta.push(DisplayedRowMeta {
+                        id: s.id,
+                        raw_title: subject_display_title(s).to_string(),
+                    });
+                    let row = self.build_subject_row(s, idx, SubjectRowSize::Md, cx);
+                    next_child_indices.push(child_count);
+                    scroll_area = scroll_area.child(row);
+                    child_count += 1;
+                }
+            } else {
                 let empty_msg = if is_today {
                     "今天暂无放送"
                 } else {
@@ -919,26 +1057,10 @@ impl Render for CalendarPage {
                             .text_color(RaycastTokens::fg_tertiary()),
                     ),
                 );
-            } else {
-                for (idx, s) in day_items.iter().enumerate() {
-                    displayed_meta.push(DisplayedRowMeta {
-                        id: s.id,
-                        raw_title: subject_display_title(s).to_string(),
-                    });
-                    let row = self.build_subject_row(
-                        s,
-                        idx,
-                        SubjectRowSize::Md,
-                        &airing_offsets,
-                        cx,
-                    );
-                    self.rendered_child_indices.push(child_count);
-                    scroll_area = scroll_area.child(row);
-                    child_count += 1;
-                }
             }
         }
 
+        self.rendered_child_indices = next_child_indices;
         self.sync_shortcuts(
             &displayed_meta,
             is_filtering,
@@ -1054,5 +1176,21 @@ mod tests {
         assert_eq!(grouped[0].0, 1);
         assert_eq!(grouped[1].0, 5);
         assert_eq!(grouped[2].0, 6);
+
+        // 记忆化筛选与未记忆化筛选结果完全一致
+        let mut kw_cache = HashMap::new();
+        let (memo_groups, memo_total) =
+            filter_calendar_groups_memoized(&flat, &mut kw_cache, "zsdfll", None);
+        assert_eq!(memo_total, 1);
+        assert_eq!(memo_groups.len(), 1);
+        assert_eq!(memo_groups[0].0, 5);
+        assert_eq!(flat[memo_groups[0].1[0]].subject.id, 100);
+        assert!(kw_cache.contains_key(&100));
+
+        // 第二次命中同一条目缓存无需重建关键词
+        let (memo_groups_2, memo_total_2) =
+            filter_calendar_groups_memoized(&flat, &mut kw_cache, "frieren", None);
+        assert_eq!(memo_total_2, 1);
+        assert_eq!(flat[memo_groups_2[0].1[0]].subject.id, 100);
     }
 }

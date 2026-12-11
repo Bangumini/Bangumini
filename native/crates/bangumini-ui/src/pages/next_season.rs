@@ -18,17 +18,14 @@ use bangumini_core::cache::{
 };
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
-use bangumini_core::models::{
-    CollectionType, NextSeasonBangumiMatch, NextSeasonItem,
-};
-use bangumini_core::queue::get_optimistic_collection_patch_for_subject;
+use bangumini_core::models::{NextSeasonBangumiMatch, NextSeasonItem};
 use bangumini_core::traits::ToastRequest;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, label::Label, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
     px, transparent_black,
 };
@@ -584,7 +581,7 @@ async fn fetch_and_cache_next_season_base(
     Ok(items)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct DisplayedSeasonMeta {
     anilist_id: u64,
     bangumi_id: Option<u64>,
@@ -592,10 +589,110 @@ struct DisplayedSeasonMeta {
     external_url: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct NextSeasonShortcutKey {
+    item_count: usize,
+    focused_index: usize,
+    focused_item: Option<DisplayedSeasonMeta>,
+    available_pages: Vec<DayPage>,
+    current_day: DayPage,
+    is_filtering: bool,
+    copy_with_season: bool,
+}
+
+struct CachedNextSeasonFilter {
+    entries_revision: u64,
+    filter_text: String,
+    filter_weekday: String,
+    groups: Vec<(DayPage, Vec<usize>)>,
+    total: usize,
+}
+
+fn filter_next_season_groups_memoized(
+    entries: &[SeasonEntry],
+    keyword_cache: &mut HashMap<u64, Vec<String>>,
+    filter_text: &str,
+    filter_weekday: &str,
+) -> (Vec<(DayPage, Vec<usize>)>, usize) {
+    let lower = filter_text.to_lowercase();
+    let filter_day: Option<Option<u8>> = match filter_weekday {
+        "" | "nontv" => None,
+        "tba" => Some(None),
+        "0" => Some(Some(0)),
+        "1" => Some(Some(1)),
+        "2" => Some(Some(2)),
+        "3" => Some(Some(3)),
+        "4" => Some(Some(4)),
+        "5" => Some(Some(5)),
+        "6" => Some(Some(6)),
+        _ => return (Vec::new(), 0),
+    };
+
+    let mut by_day: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    let mut tba_items: Vec<usize> = Vec::new();
+    let mut total = 0usize;
+
+    for (idx, item) in entries.iter().enumerate() {
+        if filter_weekday == "nontv" {
+            if item.base.format == "TV" {
+                continue;
+            }
+        } else if let Some(expected_weekday) = filter_day
+            && item.weekday != expected_weekday
+        {
+            continue;
+        }
+
+        if !lower.is_empty() {
+            let display = item.display_name();
+            let direct_hit = display.to_lowercase().contains(&lower)
+                || item.base.title.native.to_lowercase().contains(&lower)
+                || item.base.title.romaji.to_lowercase().contains(&lower);
+            if !direct_hit {
+                let kw = keyword_cache.entry(item.base.id).or_insert_with(|| {
+                    build_subject_keywords(
+                        item.name_cn.as_deref(),
+                        (!item.base.title.native.is_empty())
+                            .then_some(item.base.title.native.as_str()),
+                    )
+                    .into_iter()
+                    .map(|k| k.to_lowercase())
+                    .collect()
+                });
+                if !kw.iter().any(|k| k.contains(&lower)) {
+                    continue;
+                }
+            }
+        }
+
+        match item.weekday {
+            Some(d) if d <= 6 => by_day.entry(d).or_default().push(idx),
+            _ => tba_items.push(idx),
+        }
+        total += 1;
+    }
+
+    let mut result = Vec::new();
+    for d in 0u8..=6 {
+        if let Some(group) = by_day.remove(&d) {
+            result.push((DayPage::Weekday(d), group));
+        }
+    }
+    if !tba_items.is_empty() {
+        result.push((DayPage::Tba, tba_items));
+    }
+    (result, total)
+}
+
 /// 下季度新番预告页面。
 pub struct NextSeasonPage {
     app_state: Entity<AppState>,
     entries: Option<Vec<SeasonEntry>>,
+    available_pages: Vec<DayPage>,
+    entries_revision: u64,
+    keyword_cache: HashMap<u64, Vec<String>>,
+    filtered_cache: Option<CachedNextSeasonFilter>,
+
     is_loading: bool,
     load_error: Option<String>,
     last_fetched_at_ms: i64,
@@ -607,10 +704,10 @@ pub struct NextSeasonPage {
     scroll_handle: ScrollHandle,
     rendered_child_indices: Vec<usize>,
 
-    col_type_map: HashMap<u64, CollectionType>,
-    last_col_map_key: (String, usize),
+    dirty_on_activate: bool,
     last_route: Route,
     last_filter_scope: (String, String),
+    last_shortcut_key: Option<NextSeasonShortcutKey>,
 
     shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
@@ -619,8 +716,10 @@ impl NextSeasonPage {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let keymap = app_state.read(cx).keymap().clone();
         let shortcut_handle = ShortcutRegistrationHandle::new(keymap);
-        let initial_route = app_state.read(cx).route().clone();
-        let initial_params = app_state.read(cx).route_params().clone();
+        let (initial_route, initial_params) = {
+            let state = app_state.read(cx);
+            (state.route().clone(), state.route_params().clone())
+        };
 
         cx.observe(&app_state, |this, app_state, cx| {
             this.handle_app_state_change(&app_state, cx);
@@ -630,6 +729,10 @@ impl NextSeasonPage {
         let mut page = Self {
             app_state,
             entries: None,
+            available_pages: Vec::new(),
+            entries_revision: 0,
+            keyword_cache: HashMap::new(),
+            filtered_cache: None,
             is_loading: false,
             load_error: None,
             last_fetched_at_ms: 0,
@@ -639,61 +742,88 @@ impl NextSeasonPage {
             focused_index: 0,
             scroll_handle: ScrollHandle::new(),
             rendered_child_indices: Vec::new(),
-            col_type_map: HashMap::new(),
-            last_col_map_key: (String::new(), 0),
+            dirty_on_activate: initial_route != Route::NextSeason,
             last_route: initial_route.clone(),
             last_filter_scope: (
                 initial_params.next_season_filter,
                 initial_params.next_season_weekday,
             ),
+            last_shortcut_key: None,
             shortcut_handle,
         };
 
         if initial_route == Route::NextSeason {
-            page.refresh_collection_status_map(cx);
             page.ensure_next_season_loaded(cx);
         }
 
         page
     }
 
-    fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let (route, params, uname, queue_len) = {
-            let state = app_state.read(cx);
-            (
-                state.route().clone(),
-                state.route_params().clone(),
-                state.username().to_string(),
-                state.queue_snapshot().len(),
-            )
-        };
+    fn ensure_filtered_cache(&mut self, filter_text: &str, filter_weekday: &str) {
+        let up_to_date = self.filtered_cache.as_ref().is_some_and(|c| {
+            c.entries_revision == self.entries_revision
+                && c.filter_text == filter_text
+                && c.filter_weekday == filter_weekday
+        });
+        if up_to_date {
+            return;
+        }
+        let entries = self.entries.as_deref().unwrap_or(&[]);
+        let (groups, total) = filter_next_season_groups_memoized(
+            entries,
+            &mut self.keyword_cache,
+            filter_text,
+            filter_weekday,
+        );
+        self.filtered_cache = Some(CachedNextSeasonFilter {
+            entries_revision: self.entries_revision,
+            filter_text: filter_text.to_string(),
+            filter_weekday: filter_weekday.to_string(),
+            groups,
+            total,
+        });
+    }
 
-        let entering_next_season =
-            route == Route::NextSeason && self.last_route != Route::NextSeason;
-        let returning_from_detail = matches!(self.last_route, Route::SubjectDetail(_));
-        self.last_route = route.clone();
+    fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
+        let route = app_state.read(cx).route().clone();
 
         if route != Route::NextSeason {
-            self.shortcut_handle.unregister();
+            if self.last_route == Route::NextSeason && self.last_shortcut_key.take().is_some() {
+                self.shortcut_handle.unregister();
+            }
+            self.last_route = route;
+            self.dirty_on_activate = true;
             return;
         }
 
-        if entering_next_season {
-            if !returning_from_detail {
-                self.focused_index = 0;
-                self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        let entering_next_season = self.last_route != Route::NextSeason;
+        let returning_from_detail = matches!(self.last_route, Route::SubjectDetail(_));
+        self.last_route = route;
+
+        if entering_next_season || self.dirty_on_activate {
+            self.dirty_on_activate = false;
+            if entering_next_season && !returning_from_detail {
                 if let Some(ref entries) = self.entries {
-                    self.current_day = earliest_entry_day(entries);
-                    self.has_applied_default_day = true;
+                    let target_day = earliest_entry_day(entries);
+                    if !self.has_applied_default_day || self.current_day != target_day {
+                        self.current_day = target_day;
+                        self.has_applied_default_day = true;
+                        self.focused_index = 0;
+                        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    }
                 }
             }
-            self.refresh_collection_status_map(cx);
             self.ensure_next_season_loaded(cx);
-        } else if self.last_col_map_key != (uname, queue_len) {
-            self.refresh_collection_status_map(cx);
         }
 
-        let next_scope = (params.next_season_filter, params.next_season_weekday);
+        let next_scope = {
+            let state = app_state.read(cx);
+            let params = state.route_params();
+            (
+                params.next_season_filter.clone(),
+                params.next_season_weekday.clone(),
+            )
+        };
         if self.last_filter_scope != next_scope {
             self.last_filter_scope = next_scope;
             self.focused_index = 0;
@@ -701,35 +831,6 @@ impl NextSeasonPage {
         }
 
         cx.notify();
-    }
-
-    fn refresh_collection_status_map(&mut self, cx: &App) {
-        let state = self.app_state.read(cx);
-        let uname = state.username().to_string();
-        let queue = state.queue_snapshot();
-        self.last_col_map_key = (uname.clone(), queue.len());
-
-        let mut map = HashMap::new();
-        if !uname.is_empty()
-            && let Ok(cols) = state.db().read_all_cached_collections(&uname)
-        {
-            for col in cols {
-                map.entry(col.subject_id).or_insert(col.collection_type);
-            }
-        }
-        for page in state.collections_memory().values() {
-            for col in &page.data {
-                map.insert(col.subject_id, col.collection_type);
-            }
-        }
-        for (&sid, _) in map.clone().iter() {
-            if let Some(patch) = get_optimistic_collection_patch_for_subject(sid, queue)
-                && let Some(ctype) = patch.collection_type
-            {
-                map.insert(sid, ctype);
-            }
-        }
-        self.col_type_map = map;
     }
 
     fn ensure_next_season_loaded(&mut self, cx: &mut Context<Self>) {
@@ -994,6 +1095,9 @@ impl NextSeasonPage {
     }
 
     fn apply_loaded_entries(&mut self, entries: Vec<SeasonEntry>) {
+        if self.entries.as_ref() == Some(&entries) {
+            return;
+        }
         let available = build_available_pages(&entries);
         if !entries.is_empty() {
             if !self.has_applied_default_day {
@@ -1003,7 +1107,11 @@ impl NextSeasonPage {
                 self.current_day = earliest_entry_day(&entries);
             }
         }
+        self.available_pages = available;
         self.entries = Some(entries);
+        self.entries_revision = self.entries_revision.wrapping_add(1);
+        self.keyword_cache.clear();
+        self.filtered_cache = None;
     }
 
     fn set_day(&mut self, day: DayPage, cx: &mut Context<Self>) {
@@ -1029,22 +1137,37 @@ impl NextSeasonPage {
     fn sync_shortcuts(
         &mut self,
         items: &[DisplayedSeasonMeta],
-        available_pages: &[DayPage],
         is_filtering: bool,
         copy_with_season: bool,
         is_active_route: bool,
         cx: &mut Context<Self>,
     ) {
         if !is_active_route {
-            self.shortcut_handle.unregister();
+            if self.last_shortcut_key.take().is_some() {
+                self.shortcut_handle.unregister();
+            }
             return;
         }
 
         let item_count = items.len();
         let focused_item = items.get(self.focused_index).cloned();
+        let next_key = NextSeasonShortcutKey {
+            item_count,
+            focused_index: self.focused_index,
+            focused_item: focused_item.clone(),
+            available_pages: self.available_pages.clone(),
+            current_day: self.current_day,
+            is_filtering,
+            copy_with_season,
+        };
+        if self.last_shortcut_key.as_ref() == Some(&next_key) {
+            return;
+        }
+        self.last_shortcut_key = Some(next_key);
+
         let current_day_snapshot = self.current_day;
-        let pages_for_left = available_pages.to_vec();
-        let pages_for_right = available_pages.to_vec();
+        let pages_for_left = self.available_pages.clone();
+        let pages_for_right = self.available_pages.clone();
 
         let state_copy = self.app_state.clone();
         let item_copy = focused_item.clone();
@@ -1176,6 +1299,10 @@ impl NextSeasonPage {
         let bangumi_id = item.bangumi_id;
         let anilist_id = item.base.id;
 
+        let collection_status = item
+            .bangumi_id
+            .and_then(|bid| self.app_state.read(cx).collection_status(bid));
+
         let mut row = SubjectRow::new(display_name)
             .id(("next-season-row", item.base.id))
             .subject_id(item.bangumi_id)
@@ -1200,9 +1327,7 @@ impl NextSeasonPage {
                 }
             });
 
-        if let Some(bid) = item.bangumi_id
-            && let Some(ctype) = self.col_type_map.get(&bid)
-        {
+        if let Some(ctype) = collection_status {
             row = row.accessory(subject_tag(ctype.label()));
         }
         if let Some(eps) = item.base.episodes
@@ -1291,15 +1416,17 @@ impl Render for NextSeasonPage {
         };
         let is_filtering = !filter_text.is_empty() || !filter_weekday.is_empty();
 
-        let entries = self.entries.as_deref().unwrap_or(&[]);
-        let available_pages = build_available_pages(entries);
+        if is_filtering {
+            self.ensure_filtered_cache(&filter_text, &filter_weekday);
+        }
 
         let mut root = v_flex().size_full();
 
         if is_filtering {
-            let filtered_groups =
-                filter_next_season_entries(entries, &filter_text, &filter_weekday);
-            let total_filtered: usize = filtered_groups.iter().map(|(_, g)| g.len()).sum();
+            let total_filtered = self
+                .filtered_cache
+                .as_ref()
+                .map_or(0, |cached| cached.total);
 
             let mut parts = vec![if filter_text.is_empty() {
                 "筛选".to_string()
@@ -1327,8 +1454,8 @@ impl Render for NextSeasonPage {
                             .text_color(RaycastTokens::fg_tertiary()),
                     ),
             );
-        } else if !available_pages.is_empty() {
-            root = root.child(self.render_day_tabs(&available_pages, cx));
+        } else if !self.available_pages.is_empty() {
+            root = root.child(self.render_day_tabs(&self.available_pages, cx));
         }
 
         let mut scroll_area = div()
@@ -1342,7 +1469,7 @@ impl Render for NextSeasonPage {
             .gap_0p5();
 
         let mut child_count = 0usize;
-        self.rendered_child_indices.clear();
+        let mut next_child_indices = Vec::new();
         let mut displayed_meta: Vec<DisplayedSeasonMeta> = Vec::new();
 
         if self.is_loading && self.entries.is_none() {
@@ -1387,9 +1514,10 @@ impl Render for NextSeasonPage {
             }
 
             if is_filtering {
-                let filtered_groups =
-                    filter_next_season_entries(entries, &filter_text, &filter_weekday);
-                let total_filtered: usize = filtered_groups.iter().map(|(_, g)| g.len()).sum();
+                let total_filtered = self
+                    .filtered_cache
+                    .as_ref()
+                    .map_or(0, |cached| cached.total);
                 self.focused_index = clamp_focus_index(self.focused_index, total_filtered);
 
                 if total_filtered == 0 {
@@ -1400,9 +1528,11 @@ impl Render for NextSeasonPage {
                                 .text_color(RaycastTokens::fg_tertiary()),
                         ),
                     );
-                } else {
+                } else if let (Some(entries), Some(cached)) =
+                    (self.entries.as_deref(), self.filtered_cache.as_ref())
+                {
                     let mut flat_idx = 0usize;
-                    for (day, items) in filtered_groups {
+                    for (day, indices) in &cached.groups {
                         scroll_area = scroll_area.child(
                             h_flex()
                                 .items_center()
@@ -1417,14 +1547,15 @@ impl Render for NextSeasonPage {
                                         .text_color(RaycastTokens::fg_tertiary()),
                                 )
                                 .child(
-                                    Label::new(format!("共 {} 部", items.len()))
+                                    Label::new(format!("共 {} 部", indices.len()))
                                         .text_xs()
                                         .text_color(RaycastTokens::fg_tertiary()),
                                 ),
                         );
                         child_count += 1;
 
-                        for item in &items {
+                        for &entry_idx in indices {
+                            let item = &entries[entry_idx];
                             displayed_meta.push(DisplayedSeasonMeta {
                                 anilist_id: item.base.id,
                                 bangumi_id: item.bangumi_id,
@@ -1432,7 +1563,7 @@ impl Render for NextSeasonPage {
                                 external_url: item.external_url(),
                             });
                             let row = self.build_season_row(item, flat_idx, &season_label, cx);
-                            self.rendered_child_indices.push(child_count);
+                            next_child_indices.push(child_count);
                             scroll_area = scroll_area.child(row);
                             child_count += 1;
                             flat_idx += 1;
@@ -1440,22 +1571,13 @@ impl Render for NextSeasonPage {
                     }
                 }
             } else {
-                let current_items: Vec<SeasonEntry> = match self.current_day {
-                    DayPage::NonTv => entries
-                        .iter()
-                        .filter(|e| e.base.format != "TV")
-                        .cloned()
-                        .collect(),
-                    DayPage::Tba => entries
-                        .iter()
-                        .filter(|e| e.weekday.is_none())
-                        .cloned()
-                        .collect(),
-                    DayPage::Weekday(d) => entries
-                        .iter()
-                        .filter(|e| e.weekday == Some(d))
-                        .cloned()
-                        .collect(),
+                let entries = self.entries.as_deref().unwrap_or(&[]);
+                let current_items: Vec<&SeasonEntry> = match self.current_day {
+                    DayPage::NonTv => entries.iter().filter(|e| e.base.format != "TV").collect(),
+                    DayPage::Tba => entries.iter().filter(|e| e.weekday.is_none()).collect(),
+                    DayPage::Weekday(d) => {
+                        entries.iter().filter(|e| e.weekday == Some(d)).collect()
+                    }
                 };
                 self.focused_index = clamp_focus_index(self.focused_index, current_items.len());
 
@@ -1496,7 +1618,7 @@ impl Render for NextSeasonPage {
                             external_url: item.external_url(),
                         });
                         let row = self.build_season_row(item, idx, &season_label, cx);
-                        self.rendered_child_indices.push(child_count);
+                        next_child_indices.push(child_count);
                         scroll_area = scroll_area.child(row);
                         child_count += 1;
                     }
@@ -1504,9 +1626,9 @@ impl Render for NextSeasonPage {
             }
         }
 
+        self.rendered_child_indices = next_child_indices;
         self.sync_shortcuts(
             &displayed_meta,
-            &available_pages,
             is_filtering,
             copy_with_season,
             is_active_route,
@@ -1729,5 +1851,26 @@ mod tests {
         // 未匹配时跳 AniList，已匹配跳 Bangumi
         assert_eq!(entries[0].external_url(), "https://bgm.tv/subject/5001");
         assert_eq!(entries[2].external_url(), "https://anilist.co/anime/30");
+
+        // 记忆化筛选与公共筛选一致并复用关键词缓存
+        let mut kw_cache = HashMap::new();
+        let (memo_groups, memo_total) =
+            filter_next_season_groups_memoized(&entries, &mut kw_cache, "zsdfll", "");
+        assert_eq!(memo_total, 1);
+        assert_eq!(memo_groups.len(), 1);
+        assert_eq!(memo_groups[0].0, DayPage::Weekday(1));
+        assert_eq!(entries[memo_groups[0].1[0]].base.id, 20);
+        assert!(kw_cache.contains_key(&20));
+
+        let (memo_nontv, memo_nontv_total) =
+            filter_next_season_groups_memoized(&entries, &mut kw_cache, "", "nontv");
+        assert_eq!(memo_nontv_total, 1);
+        assert_eq!(entries[memo_nontv[0].1[0]].base.id, 10);
+
+        let (memo_tba, memo_tba_total) =
+            filter_next_season_groups_memoized(&entries, &mut kw_cache, "", "tba");
+        assert_eq!(memo_tba_total, 1);
+        assert_eq!(memo_tba[0].0, DayPage::Tba);
+        assert_eq!(entries[memo_tba[0].1[0]].base.id, 30);
     }
 }
