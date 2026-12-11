@@ -1,28 +1,1733 @@
-//! 下季度新番预告页占位桩（Wave 4 `ui-pages-primary` 负责完整实现）。
+//! 下季度新番预告页（1:1 对齐 `src/pages/NextSeasonPage.tsx`）。
+//!
+//! 功能：
+//! - AniList 下季度分页查询（`perPage=50`，1 天 `next-season-base-*` 缓存）；
+//! - 并发度 4 匹配 Bangumi 条目（30 天 `next-season-match-*` 缓存 + SQLite 封面回退）；
+//! - 星期一..周日 / 未定 (`tba`) / 非TV (`nontv`) 标签页（`ArrowLeft`/`ArrowRight` 非筛选态循环）；
+//! - 顶部关键词（含拼音/首字母）+ 星期筛选，按 `0..=6` 与 `tba` 分组展示；
+//! - Priority 10 键盘导航（`ArrowUp`/`ArrowDown` 循环滚动、`Enter` 匹配则进详情否则打开 AniList、`Ctrl+O` 浏览器打开、`Ctrl+Enter` 复制条目标题 + Toast + 隐藏）。
 
-use gpui_kit::component::label::Label;
-use gpui_kit::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::app_state::AppState;
-use crate::theme::RaycastTokens;
+use bangumini_core::api::{AniListClient, BangumiClient, SearchSubjectsParams, get_next_season_info};
+use bangumini_core::cache::{
+    SqliteCache, current_time_ms, get_preferred_subject_cover_url, is_cache_stale,
+    is_useful_image_url,
+};
+use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
+use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
+use bangumini_core::models::{
+    CollectionType, NextSeasonBangumiMatch, NextSeasonItem,
+};
+use bangumini_core::queue::get_optimistic_collection_patch_for_subject;
+use bangumini_core::traits::ToastRequest;
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{h_flex, label::Label, v_flex};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    px, transparent_black,
+};
+use serde::Deserialize;
+use tokio::sync::Semaphore;
 
+use crate::app_state::{AppState, Route};
+use crate::components::{SubjectRow, SubjectRowSize, subject_meta, subject_tag};
+use crate::keymap::{
+    GpuiShortcutBinding, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
+    ShortcutRegistrationHandle, ShortcutSpec,
+};
+use crate::theme::{RADIUS_ROW, RaycastTokens};
+
+const NEXT_SEASON_BASE_CACHE_PREFIX: &str = "next-season-base-";
+const NEXT_SEASON_MATCH_CACHE_PREFIX: &str = "next-season-match-";
+const LEGACY_SQLITE_NEXT_SEASON_CACHE_PREFIX: &str = "next-season-";
+const NEXT_SEASON_BASE_CACHE_TTL_MS: i64 = 1000 * 60 * 60 * 24;
+const NEXT_SEASON_BANGUMI_MATCH_TTL_MS: i64 = 1000 * 60 * 60 * 24 * 30;
+const NEXT_SEASON_MATCH_CONCURRENCY: usize = 4;
+const NEXT_SEASON_STALE_TIME_MS: i64 = 5 * 60 * 1000;
+
+/// 分页标识：`0..=6`（周日..周六）、`Tba`（未定）、`NonTv`（非TV）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DayPage {
+    Weekday(u8),
+    Tba,
+    NonTv,
+}
+
+impl DayPage {
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::Weekday(0) => "星期日",
+            Self::Weekday(1) => "星期一",
+            Self::Weekday(2) => "星期二",
+            Self::Weekday(3) => "星期三",
+            Self::Weekday(4) => "星期四",
+            Self::Weekday(5) => "星期五",
+            Self::Weekday(6) => "星期六",
+            Self::Weekday(_) => "未知",
+            Self::Tba => "未定 (TBA)",
+            Self::NonTv => "非TV",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Weekday(0) => "周日",
+            Self::Weekday(1) => "周一",
+            Self::Weekday(2) => "周二",
+            Self::Weekday(3) => "周三",
+            Self::Weekday(4) => "周四",
+            Self::Weekday(5) => "周五",
+            Self::Weekday(6) => "周六",
+            Self::Weekday(_) => "未知",
+            Self::Tba => "未定",
+            Self::NonTv => "非TV",
+        }
+    }
+
+    pub fn filter_label(value: &str) -> &'static str {
+        match value {
+            "0" => "星期日",
+            "1" => "星期一",
+            "2" => "星期二",
+            "3" => "星期三",
+            "4" => "星期四",
+            "5" => "星期五",
+            "6" => "星期六",
+            "tba" => "未定",
+            "nontv" => "非TV",
+            _ => "",
+        }
+    }
+}
+
+/// 合并 AniList 信息与 Bangumi 匹配后的展示条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonEntry {
+    pub base: NextSeasonItem,
+    pub weekday: Option<u8>,
+    pub name_cn: Option<String>,
+    pub bangumi_id: Option<u64>,
+}
+
+impl SeasonEntry {
+    pub fn display_name(&self) -> &str {
+        if let Some(ref cn) = self.name_cn
+            && !cn.is_empty()
+        {
+            return cn;
+        }
+        if !self.base.title.native.is_empty() {
+            return &self.base.title.native;
+        }
+        &self.base.title.romaji
+    }
+
+    pub fn external_url(&self) -> String {
+        if let Some(bid) = self.bangumi_id {
+            format!("https://bgm.tv/subject/{bid}")
+        } else {
+            format!("https://anilist.co/anime/{}", self.base.id)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacySeasonEntry {
+    #[serde(flatten)]
+    base: NextSeasonItem,
+    #[serde(rename = "nameCn", default)]
+    name_cn: Option<String>,
+    #[serde(rename = "bangumiId", default)]
+    bangumi_id: Option<u64>,
+}
+
+fn base_cache_key_for(season_year: u32, season: &str) -> String {
+    format!("{NEXT_SEASON_BASE_CACHE_PREFIX}{season_year}-{season}")
+}
+
+fn legacy_cache_key_for(season_year: u32, season: &str) -> String {
+    format!("{LEGACY_SQLITE_NEXT_SEASON_CACHE_PREFIX}{season_year}-{season}")
+}
+
+fn match_cache_key_for(anilist_id: u64) -> String {
+    format!("{NEXT_SEASON_MATCH_CACHE_PREFIX}{anilist_id}")
+}
+
+/// 计算条目对应的 UTC 星期（`0`=周日 .. `6`=周六），无有效日期返回 `None`。
+pub fn get_weekday(item: &NextSeasonItem) -> Option<u8> {
+    if let Some(airing_at) = item.airing_at
+        && airing_at > 0
+        && let Some(dt) = DateTime::from_timestamp(airing_at, 0)
+    {
+        return Some(dt.weekday().num_days_from_sunday() as u8);
+    }
+    let y = item.start_date.year;
+    let m = item.start_date.month;
+    if y > 0
+        && m > 0
+        && let Some(d) = item.start_date.day.filter(|&d| d > 0)
+        && let Some(date) = NaiveDate::from_ymd_opt(y as i32, m, d)
+    {
+        return Some(date.weekday().num_days_from_sunday() as u8);
+    }
+    None
+}
+
+/// 判断条目是否已开播（`airingAt < now` 或 `startDate` 早于昨天）。
+pub fn is_aired_at(item: &NextSeasonItem, now_ms: i64) -> bool {
+    let now_sec = now_ms / 1000;
+    if let Some(airing_at) = item.airing_at
+        && airing_at < now_sec
+    {
+        return true;
+    }
+    let y = item.start_date.year;
+    let m = item.start_date.month;
+    if y > 0
+        && m > 0
+        && let Some(d) = item.start_date.day.filter(|&d| d > 0)
+        && let Some(naive_dt) = NaiveDate::from_ymd_opt(y as i32, m, d)
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+        && let Some(local_dt) = Local.from_local_datetime(&naive_dt).earliest()
+        && local_dt.timestamp() < now_sec - 86_400
+    {
+        return true;
+    }
+    false
+}
+
+/// 过滤掉已开播条目。
+pub fn filter_upcoming_next_season_items(
+    items: &[NextSeasonItem],
+    now_ms: i64,
+) -> Vec<NextSeasonItem> {
+    items
+        .iter()
+        .filter(|item| !is_aired_at(item, now_ms))
+        .cloned()
+        .collect()
+}
+
+/// 格式化条目首播日期标签。
+pub fn format_date(item: &NextSeasonItem, season_label: &str) -> String {
+    let y = item.start_date.year;
+    let m = item.start_date.month;
+    if y > 0 && m > 0 {
+        if let Some(d) = item.start_date.day.filter(|&d| d > 0) {
+            return format!("{m}月{d}日");
+        }
+        return format!("{y}年{m}月");
+    }
+    season_label.to_string()
+}
+
+/// 格式化副标题（日期 + UTC 播出时刻）。
+pub fn format_airing_subtitle(item: &NextSeasonItem, season_label: &str) -> String {
+    let date_str = format_date(item, season_label);
+    if let Some(airing_at) = item.airing_at
+        && let Some(dt) = DateTime::from_timestamp(airing_at, 0)
+    {
+        return format!("{date_str} {:02}:{:02}", dt.hour(), dt.minute());
+    }
+    date_str
+}
+
+/// 格式化动画媒介类型标签。
+pub fn format_media_type(format: &str) -> &str {
+    match format {
+        "MOVIE" => "剧场版",
+        "TV" => "TV",
+        other => other,
+    }
+}
+
+/// 构建有序可用分页列表：周一(`1`)..周六(`6`) -> 周日(`0`) -> 未定(`Tba`) -> 非TV(`NonTv`)。
+pub fn build_available_pages(entries: &[SeasonEntry]) -> Vec<DayPage> {
+    let mut has_weekday = [false; 7];
+    let mut has_tba = false;
+    let mut has_nontv = false;
+
+    for entry in entries {
+        match entry.weekday {
+            Some(d) if d <= 6 => has_weekday[d as usize] = true,
+            _ => has_tba = true,
+        }
+        if entry.base.format != "TV" {
+            has_nontv = true;
+        }
+    }
+
+    let mut pages = Vec::new();
+    for d in 1u8..=6 {
+        if has_weekday[d as usize] {
+            pages.push(DayPage::Weekday(d));
+        }
+    }
+    if has_weekday[0] {
+        pages.push(DayPage::Weekday(0));
+    }
+    if has_tba {
+        pages.push(DayPage::Tba);
+    }
+    if has_nontv {
+        pages.push(DayPage::NonTv);
+    }
+    pages
+}
+
+/// 在可用分页间循环切换。
+pub fn step_available_page(available: &[DayPage], current: DayPage, delta: isize) -> DayPage {
+    if available.is_empty() {
+        return current;
+    }
+    let Some(idx) = available.iter().position(|&p| p == current) else {
+        return available[0];
+    };
+    let next_idx = ((idx as isize + delta).rem_euclid(available.len() as isize)) as usize;
+    available[next_idx]
+}
+
+/// 计算最早开播条目所在的日历页（用于首次加载默认定位）。
+pub fn earliest_entry_day(entries: &[SeasonEntry]) -> DayPage {
+    let mut earliest_day = DayPage::Tba;
+    let mut earliest_ts: Option<i64> = None;
+
+    for entry in entries {
+        let candidate_ts = if let Some(airing_at) = entry.base.airing_at {
+            Some(airing_at)
+        } else {
+            let y = entry.base.start_date.year;
+            let m = entry.base.start_date.month;
+            entry
+                .base
+                .start_date
+                .day
+                .filter(|&d| y > 0 && m > 0 && d > 0)
+                .and_then(|d| NaiveDate::from_ymd_opt(y as i32, m, d))
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
+                .map(|dt| dt.timestamp())
+        };
+
+        if let Some(ts) = candidate_ts
+            && earliest_ts.is_none_or(|best| ts < best)
+        {
+            earliest_ts = Some(ts);
+            earliest_day = entry.weekday.map(DayPage::Weekday).unwrap_or(DayPage::Tba);
+        }
+    }
+
+    earliest_day
+}
+
+/// 筛选并按 `0..=6` 与 `tba` 分组新番条目。
+pub fn filter_next_season_entries(
+    entries: &[SeasonEntry],
+    filter_text: &str,
+    filter_weekday: &str,
+) -> Vec<(DayPage, Vec<SeasonEntry>)> {
+    let lower = filter_text.to_lowercase();
+
+    let filtered: Vec<&SeasonEntry> = entries
+        .iter()
+        .filter(|item| {
+            if filter_weekday == "nontv" {
+                if item.base.format == "TV" {
+                    return false;
+                }
+            } else if !filter_weekday.is_empty() {
+                let key = item
+                    .weekday
+                    .map(|w| w.to_string())
+                    .unwrap_or_else(|| "tba".to_string());
+                if key != filter_weekday {
+                    return false;
+                }
+            }
+
+            if !lower.is_empty() {
+                let display = item.display_name();
+                if display.to_lowercase().contains(&lower)
+                    || item.base.title.native.to_lowercase().contains(&lower)
+                    || item.base.title.romaji.to_lowercase().contains(&lower)
+                {
+                    return true;
+                }
+                let kw = build_subject_keywords(
+                    item.name_cn.as_deref(),
+                    (!item.base.title.native.is_empty())
+                        .then_some(item.base.title.native.as_str()),
+                );
+                return kw.iter().any(|k| k.to_lowercase().contains(&lower));
+            }
+
+            true
+        })
+        .collect();
+
+    let mut by_day: BTreeMap<u8, Vec<SeasonEntry>> = BTreeMap::new();
+    let mut tba_items: Vec<SeasonEntry> = Vec::new();
+
+    for item in filtered {
+        match item.weekday {
+            Some(d) if d <= 6 => by_day.entry(d).or_default().push(item.clone()),
+            _ => tba_items.push(item.clone()),
+        }
+    }
+
+    let mut result = Vec::new();
+    for d in 0u8..=6 {
+        if let Some(group) = by_day.remove(&d) {
+            result.push((DayPage::Weekday(d), group));
+        }
+    }
+    if !tba_items.is_empty() {
+        result.push((DayPage::Tba, tba_items));
+    }
+    result
+}
+
+fn wrap_focus_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        ((current as isize + delta).rem_euclid(len as isize)) as usize
+    }
+}
+
+fn clamp_focus_index(current: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        current.min(len - 1)
+    }
+}
+
+fn migrate_legacy_next_season_cache(
+    db: &SqliteCache,
+    base_key: &str,
+    legacy_key: &str,
+    now_ms: i64,
+) -> Option<Vec<NextSeasonItem>> {
+    let legacy_entries = db
+        .read_cached_value::<Vec<LegacySeasonEntry>>(legacy_key)
+        .ok()
+        .flatten()?;
+    let raw_items: Vec<NextSeasonItem> = legacy_entries.iter().map(|e| e.base.clone()).collect();
+    let base_items = filter_upcoming_next_season_items(&raw_items, now_ms);
+    let _ = db.write_cached_value(base_key, &base_items);
+    for entry in &legacy_entries {
+        if entry.bangumi_id.is_some() {
+            let m = NextSeasonBangumiMatch {
+                query: entry.base.title.native.clone(),
+                bangumi_id: entry.bangumi_id,
+                name_cn: entry.name_cn.clone(),
+            };
+            let _ = db.write_cached_value(&match_cache_key_for(entry.base.id), &m);
+        }
+    }
+    Some(base_items)
+}
+
+async fn fetch_bangumi_match(
+    client: &BangumiClient,
+    item: &NextSeasonItem,
+) -> Result<NextSeasonBangumiMatch, String> {
+    let query = item.title.native.clone();
+    if query.trim().is_empty() {
+        return Ok(NextSeasonBangumiMatch {
+            query,
+            bangumi_id: None,
+            name_cn: None,
+        });
+    }
+    let resp = client
+        .search_subjects(&SearchSubjectsParams {
+            keyword: query.clone(),
+            sort: None,
+            subject_types: vec![2],
+            limit: Some(3),
+            offset: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let first = resp.data.first();
+    Ok(NextSeasonBangumiMatch {
+        query,
+        bangumi_id: first.map(|s| s.id),
+        name_cn: first.map(|s| {
+            if !s.name_cn.is_empty() {
+                s.name_cn.clone()
+            } else {
+                s.name.clone()
+            }
+        }),
+    })
+}
+
+async fn resolve_next_season_entries(
+    db: &SqliteCache,
+    bangumi_client: Arc<BangumiClient>,
+    base_items: &[NextSeasonItem],
+    refresh_missing_or_stale_matches: bool,
+    now_ms: i64,
+) -> (Vec<SeasonEntry>, bool) {
+    let mut matches: Vec<Option<NextSeasonBangumiMatch>> = Vec::with_capacity(base_items.len());
+    let mut pending: Vec<(usize, NextSeasonItem, Option<NextSeasonBangumiMatch>)> = Vec::new();
+    let mut needs_bangumi_refresh = false;
+
+    for (index, item) in base_items.iter().enumerate() {
+        let key = match_cache_key_for(item.id);
+        let cached = db
+            .read_cached_value_entry::<NextSeasonBangumiMatch>(&key)
+            .ok()
+            .flatten();
+        let payload = cached.as_ref().map(|c| c.payload.clone());
+        let stale = cached.as_ref().is_none_or(|c| {
+            is_cache_stale(c.updated_at, NEXT_SEASON_BANGUMI_MATCH_TTL_MS, now_ms)
+        });
+        let title_changed_without_match = payload.as_ref().is_some_and(|p| {
+            p.bangumi_id.is_none() && p.query != item.title.native
+        });
+        let should_refresh = payload.is_none() || stale || title_changed_without_match;
+
+        matches.push(payload.clone());
+        if should_refresh {
+            needs_bangumi_refresh = true;
+            if refresh_missing_or_stale_matches {
+                pending.push((index, item.clone(), payload));
+            }
+        }
+    }
+
+    if refresh_missing_or_stale_matches && !pending.is_empty() {
+        let semaphore = Arc::new(Semaphore::new(NEXT_SEASON_MATCH_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (index, item, fallback) in pending {
+            let permit_sem = semaphore.clone();
+            let client = bangumi_client.clone();
+            let db_clone = db.clone();
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await;
+                let resolved = match fetch_bangumi_match(&client, &item).await {
+                    Ok(next_match) => {
+                        let _ = db_clone
+                            .write_cached_value(&match_cache_key_for(item.id), &next_match);
+                        Some(next_match)
+                    }
+                    Err(_) => fallback,
+                };
+                (index, resolved)
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, resolved)) = res {
+                matches[idx] = resolved;
+            }
+        }
+        needs_bangumi_refresh = false;
+    }
+
+    let entries = base_items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let m = matches[index].as_ref();
+            let bangumi_id = m.and_then(|v| v.bangumi_id);
+            let mut cover = item.cover.clone();
+            if let Some(bid) = bangumi_id
+                && !is_useful_image_url(Some(&cover))
+                && let Ok(Some(subj)) = db.read_cached_subject(bid)
+                && let Some(cached_cover) = get_preferred_subject_cover_url(&subj.images)
+            {
+                cover = cached_cover.to_string();
+            }
+            let mut base = item.clone();
+            base.cover = cover;
+            SeasonEntry {
+                weekday: get_weekday(&base),
+                name_cn: m.and_then(|v| v.name_cn.clone()),
+                bangumi_id,
+                base,
+            }
+        })
+        .collect();
+
+    (entries, needs_bangumi_refresh)
+}
+
+async fn fetch_and_cache_next_season_base(
+    anilist_client: &AniListClient,
+    db: &SqliteCache,
+    base_cache_key: &str,
+    now_ms: i64,
+) -> Result<Vec<NextSeasonItem>, String> {
+    let raw = anilist_client
+        .get_next_season()
+        .await
+        .map_err(|e| e.to_string())?;
+    let items = filter_upcoming_next_season_items(&raw, now_ms);
+    let db_bg = db.clone();
+    let key_bg = base_cache_key.to_string();
+    let items_bg = items.clone();
+    tokio::spawn(async move {
+        let _ = db_bg.write_cached_value(&key_bg, &items_bg);
+    });
+    Ok(items)
+}
+
+#[derive(Clone)]
+struct DisplayedSeasonMeta {
+    anilist_id: u64,
+    bangumi_id: Option<u64>,
+    raw_title: String,
+    external_url: String,
+}
+
+/// 下季度新番预告页面。
 pub struct NextSeasonPage {
-    #[allow(dead_code)]
     app_state: Entity<AppState>,
+    entries: Option<Vec<SeasonEntry>>,
+    is_loading: bool,
+    load_error: Option<String>,
+    last_fetched_at_ms: i64,
+    fetch_in_flight: bool,
+
+    current_day: DayPage,
+    has_applied_default_day: bool,
+    focused_index: usize,
+    scroll_handle: ScrollHandle,
+    rendered_child_indices: Vec<usize>,
+
+    col_type_map: HashMap<u64, CollectionType>,
+    last_col_map_key: (String, usize),
+    last_route: Route,
+    last_filter_scope: (String, String),
+
+    shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
 impl NextSeasonPage {
-    pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
-        Self { app_state }
+    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let keymap = app_state.read(cx).keymap().clone();
+        let shortcut_handle = ShortcutRegistrationHandle::new(keymap);
+        let initial_route = app_state.read(cx).route().clone();
+        let initial_params = app_state.read(cx).route_params().clone();
+
+        cx.observe(&app_state, |this, app_state, cx| {
+            this.handle_app_state_change(&app_state, cx);
+        })
+        .detach();
+
+        let mut page = Self {
+            app_state,
+            entries: None,
+            is_loading: false,
+            load_error: None,
+            last_fetched_at_ms: 0,
+            fetch_in_flight: false,
+            current_day: DayPage::Weekday(0),
+            has_applied_default_day: false,
+            focused_index: 0,
+            scroll_handle: ScrollHandle::new(),
+            rendered_child_indices: Vec::new(),
+            col_type_map: HashMap::new(),
+            last_col_map_key: (String::new(), 0),
+            last_route: initial_route.clone(),
+            last_filter_scope: (
+                initial_params.next_season_filter,
+                initial_params.next_season_weekday,
+            ),
+            shortcut_handle,
+        };
+
+        if initial_route == Route::NextSeason {
+            page.refresh_collection_status_map(cx);
+            page.ensure_next_season_loaded(cx);
+        }
+
+        page
+    }
+
+    fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
+        let (route, params, uname, queue_len) = {
+            let state = app_state.read(cx);
+            (
+                state.route().clone(),
+                state.route_params().clone(),
+                state.username().to_string(),
+                state.queue_snapshot().len(),
+            )
+        };
+
+        let entering_next_season =
+            route == Route::NextSeason && self.last_route != Route::NextSeason;
+        let returning_from_detail = matches!(self.last_route, Route::SubjectDetail(_));
+        self.last_route = route.clone();
+
+        if route != Route::NextSeason {
+            self.shortcut_handle.unregister();
+            return;
+        }
+
+        if entering_next_season {
+            if !returning_from_detail {
+                self.focused_index = 0;
+                self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                if let Some(ref entries) = self.entries {
+                    self.current_day = earliest_entry_day(entries);
+                    self.has_applied_default_day = true;
+                }
+            }
+            self.refresh_collection_status_map(cx);
+            self.ensure_next_season_loaded(cx);
+        } else if self.last_col_map_key != (uname, queue_len) {
+            self.refresh_collection_status_map(cx);
+        }
+
+        let next_scope = (params.next_season_filter, params.next_season_weekday);
+        if self.last_filter_scope != next_scope {
+            self.last_filter_scope = next_scope;
+            self.focused_index = 0;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        }
+
+        cx.notify();
+    }
+
+    fn refresh_collection_status_map(&mut self, cx: &App) {
+        let state = self.app_state.read(cx);
+        let uname = state.username().to_string();
+        let queue = state.queue_snapshot();
+        self.last_col_map_key = (uname.clone(), queue.len());
+
+        let mut map = HashMap::new();
+        if !uname.is_empty()
+            && let Ok(cols) = state.db().read_all_cached_collections(&uname)
+        {
+            for col in cols {
+                map.entry(col.subject_id).or_insert(col.collection_type);
+            }
+        }
+        for page in state.collections_memory().values() {
+            for col in &page.data {
+                map.insert(col.subject_id, col.collection_type);
+            }
+        }
+        for (&sid, _) in map.clone().iter() {
+            if let Some(patch) = get_optimistic_collection_patch_for_subject(sid, queue)
+                && let Some(ctype) = patch.collection_type
+            {
+                map.insert(sid, ctype);
+            }
+        }
+        self.col_type_map = map;
+    }
+
+    fn ensure_next_season_loaded(&mut self, cx: &mut Context<Self>) {
+        let now = current_time_ms();
+        let should_load =
+            self.entries.is_none() || (now - self.last_fetched_at_ms >= NEXT_SEASON_STALE_TIME_MS);
+        if !should_load || self.fetch_in_flight {
+            return;
+        }
+        self.fetch_next_season_pipeline(cx);
+    }
+
+    fn fetch_next_season_pipeline(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_in_flight {
+            return;
+        }
+        self.fetch_in_flight = true;
+        if self.entries.is_none() {
+            self.is_loading = true;
+        }
+
+        let info = get_next_season_info();
+        let base_cache_key = base_cache_key_for(info.season_year, &info.season);
+        let legacy_key = legacy_cache_key_for(info.season_year, &info.season);
+
+        let (db, anilist_client, bangumi_client, runtime) = {
+            let state = self.app_state.read(cx);
+            (
+                state.db().clone(),
+                state.anilist_client().clone(),
+                state.bangumi_public_client().clone(),
+                state.runtime().clone(),
+            )
+        };
+
+        self.app_state.update(cx, |s, cx| {
+            s.begin_fetch("新番", cx);
+        });
+
+        cx.spawn(async move |weak, cx| {
+            // 先读取本地缓存与匹配状态，以便立刻呈现缓存首屏
+            let now = current_time_ms();
+            let db_cleanup = db.clone();
+            let keep_key = base_cache_key.clone();
+            runtime.spawn(async move {
+                let _ = db_cleanup.delete_cached_values_by_prefix_except(
+                    NEXT_SEASON_BASE_CACHE_PREFIX,
+                    &keep_key,
+                );
+            });
+
+            let db_read = db.clone();
+            let base_key_read = base_cache_key.clone();
+            let legacy_key_read = legacy_key.clone();
+            let bgm_for_cache = bangumi_client.clone();
+
+            enum InitialStage {
+                Cached {
+                    entries: Vec<SeasonEntry>,
+                    base_items: Vec<NextSeasonItem>,
+                    stale_base: bool,
+                    needs_matches: bool,
+                },
+                ColdFetchNeeded,
+            }
+
+            let stage = runtime
+                .spawn(async move {
+                    let mut cached_base = db_read
+                        .read_cached_value_entry::<Vec<NextSeasonItem>>(&base_key_read)
+                        .ok()
+                        .flatten();
+                    if cached_base.is_none()
+                        && migrate_legacy_next_season_cache(
+                            &db_read,
+                            &base_key_read,
+                            &legacy_key_read,
+                            now,
+                        )
+                        .is_some()
+                    {
+                        cached_base = db_read
+                            .read_cached_value_entry::<Vec<NextSeasonItem>>(&base_key_read)
+                            .ok()
+                            .flatten();
+                    }
+
+                    if let Some(cached) = cached_base
+                        && !cached.payload.is_empty()
+                    {
+                        let base_items = filter_upcoming_next_season_items(&cached.payload, now);
+                        let stale_base = is_cache_stale(
+                            cached.updated_at,
+                            NEXT_SEASON_BASE_CACHE_TTL_MS,
+                            now,
+                        );
+                        let (entries, needs_matches) = resolve_next_season_entries(
+                            &db_read,
+                            bgm_for_cache,
+                            &base_items,
+                            false,
+                            now,
+                        )
+                        .await;
+                        InitialStage::Cached {
+                            entries,
+                            base_items,
+                            stale_base,
+                            needs_matches,
+                        }
+                    } else {
+                        InitialStage::ColdFetchNeeded
+                    }
+                })
+                .await
+                .unwrap_or(InitialStage::ColdFetchNeeded);
+
+            match stage {
+                InitialStage::Cached {
+                    entries,
+                    base_items,
+                    stale_base,
+                    needs_matches,
+                } => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.is_loading = false;
+                        this.load_error = None;
+                        this.apply_loaded_entries(entries);
+                        if !stale_base && !needs_matches {
+                            this.last_fetched_at_ms = current_time_ms();
+                            this.fetch_in_flight = false;
+                            this.app_state.update(cx, |s, cx| {
+                                s.end_fetch("新番", cx);
+                            });
+                        }
+                        cx.notify();
+                    });
+
+                    if !stale_base && !needs_matches {
+                        return;
+                    }
+
+                    // 后台刷新过期基础列表或缺失/过期 Bangumi 匹配
+                    let bg_res = runtime
+                        .spawn(async move {
+                            let now2 = current_time_ms();
+                            let refreshed_base = if stale_base {
+                                fetch_and_cache_next_season_base(
+                                    &anilist_client,
+                                    &db,
+                                    &base_cache_key,
+                                    now2,
+                                )
+                                .await?
+                            } else {
+                                base_items
+                            };
+                            let (next_entries, _) = resolve_next_season_entries(
+                                &db,
+                                bangumi_client,
+                                &refreshed_base,
+                                true,
+                                now2,
+                            )
+                            .await;
+                            Ok::<Vec<SeasonEntry>, String>(next_entries)
+                        })
+                        .await;
+
+                    let _ = weak.update(cx, |this, cx| {
+                        this.fetch_in_flight = false;
+                        this.app_state.update(cx, |s, cx| {
+                            s.end_fetch("新番", cx);
+                        });
+                        match bg_res {
+                            Ok(Ok(next_entries)) => {
+                                this.last_fetched_at_ms = current_time_ms();
+                                this.load_error = None;
+                                this.apply_loaded_entries(next_entries);
+                            }
+                            Ok(Err(err)) => {
+                                this.load_error = Some(err);
+                            }
+                            Err(e) => {
+                                this.load_error = Some(e.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                InitialStage::ColdFetchNeeded => {
+                    let cold_res = runtime
+                        .spawn(async move {
+                            let now2 = current_time_ms();
+                            match fetch_and_cache_next_season_base(
+                                &anilist_client,
+                                &db,
+                                &base_cache_key,
+                                now2,
+                            )
+                            .await
+                            {
+                                Ok(base_items) => {
+                                    let (entries, _) = resolve_next_season_entries(
+                                        &db,
+                                        bangumi_client,
+                                        &base_items,
+                                        true,
+                                        now2,
+                                    )
+                                    .await;
+                                    Ok(entries)
+                                }
+                                Err(err) => {
+                                    if let Some(migrated) = migrate_legacy_next_season_cache(
+                                        &db,
+                                        &base_cache_key,
+                                        &legacy_key,
+                                        now2,
+                                    ) {
+                                        let (entries, _) = resolve_next_season_entries(
+                                            &db,
+                                            bangumi_client,
+                                            &migrated,
+                                            false,
+                                            now2,
+                                        )
+                                        .await;
+                                        return Ok(entries);
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        })
+                        .await;
+
+                    let _ = weak.update(cx, |this, cx| {
+                        this.fetch_in_flight = false;
+                        this.is_loading = false;
+                        this.app_state.update(cx, |s, cx| {
+                            s.end_fetch("新番", cx);
+                        });
+                        match cold_res {
+                            Ok(Ok(entries)) => {
+                                this.last_fetched_at_ms = current_time_ms();
+                                this.load_error = None;
+                                this.apply_loaded_entries(entries);
+                            }
+                            Ok(Err(err)) => {
+                                this.load_error = Some(err);
+                            }
+                            Err(e) => {
+                                this.load_error = Some(e.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_loaded_entries(&mut self, entries: Vec<SeasonEntry>) {
+        let available = build_available_pages(&entries);
+        if !entries.is_empty() {
+            if !self.has_applied_default_day {
+                self.has_applied_default_day = true;
+                self.current_day = earliest_entry_day(&entries);
+            } else if !available.contains(&self.current_day) {
+                self.current_day = earliest_entry_day(&entries);
+            }
+        }
+        self.entries = Some(entries);
+    }
+
+    fn set_day(&mut self, day: DayPage, cx: &mut Context<Self>) {
+        if self.current_day != day {
+            self.current_day = day;
+            self.focused_index = 0;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        }
+    }
+
+    fn move_focus(&mut self, delta: isize, len: usize, cx: &mut Context<Self>) {
+        if len == 0 {
+            return;
+        }
+        self.focused_index = wrap_focus_index(self.focused_index, delta, len);
+        if let Some(&child_idx) = self.rendered_child_indices.get(self.focused_index) {
+            self.scroll_handle.scroll_to_item(child_idx);
+        }
+        cx.notify();
+    }
+
+    fn sync_shortcuts(
+        &mut self,
+        items: &[DisplayedSeasonMeta],
+        available_pages: &[DayPage],
+        is_filtering: bool,
+        copy_with_season: bool,
+        is_active_route: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_active_route {
+            self.shortcut_handle.unregister();
+            return;
+        }
+
+        let item_count = items.len();
+        let focused_item = items.get(self.focused_index).cloned();
+        let current_day_snapshot = self.current_day;
+        let pages_for_left = available_pages.to_vec();
+        let pages_for_right = available_pages.to_vec();
+
+        let state_copy = self.app_state.clone();
+        let item_copy = focused_item.clone();
+
+        let state_open = self.app_state.clone();
+        let item_open = focused_item.clone();
+
+        let state_enter = self.app_state.clone();
+        let item_enter = focused_item;
+
+        let weak_left = cx.entity().downgrade();
+        let weak_right = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        let weak_down = cx.entity().downgrade();
+
+        let bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Enter").with_mod(true),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_copy {
+                        let copied = get_subject_title_for_copy(&item.raw_title, copy_with_season);
+                        let state = state_copy.read(cx);
+                        if state.copy_to_clipboard(&copied).is_ok() {
+                            state.show_toast(ToastRequest::success("已复制条目名"));
+                            state.hide_window();
+                        }
+                    }
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("o")
+                    .with_mod(true)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_open {
+                        let _ = state_open.read(cx).open_external_url(&item.external_url);
+                    }
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowLeft")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(move |_| !is_filtering),
+                Rc::new(move |_, _, cx| {
+                    let next = step_available_page(&pages_for_left, current_day_snapshot, -1);
+                    let _ = weak_left.update(cx, |this, cx| {
+                        this.set_day(next, cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowRight")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(move |_| !is_filtering),
+                Rc::new(move |_, _, cx| {
+                    let next = step_available_page(&pages_for_right, current_day_snapshot, 1);
+                    let _ = weak_right.update(cx, |this, cx| {
+                        this.set_day(next, cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowUp")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    let _ = weak_up.update(cx, |this, cx| {
+                        this.move_focus(-1, item_count, cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowDown")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    let _ = weak_down.update(cx, |this, cx| {
+                        this.move_focus(1, item_count, cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Enter")
+                    .with_mod(false)
+                    .with_alt(false)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_enter {
+                        if let Some(bid) = item.bangumi_id {
+                            state_enter.update(cx, |s, cx| {
+                                s.open_subject_detail(bid as i64, cx);
+                            });
+                        } else {
+                            let url = format!("https://anilist.co/anime/{}", item.anilist_id);
+                            let _ = state_enter.read(cx).open_external_url(&url);
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        self.shortcut_handle.sync(
+            bindings,
+            ShortcutOptions {
+                enabled: true,
+                phase: KeyPhase::Bubble,
+                priority: PRIORITY_PAGE,
+            },
+        );
+    }
+
+    fn build_season_row(
+        &self,
+        item: &SeasonEntry,
+        idx: usize,
+        season_label: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let display_name = item.display_name().to_string();
+        let subtitle = format_airing_subtitle(&item.base, season_label);
+        let cover_url = is_useful_image_url(Some(&item.base.cover)).then(|| item.base.cover.clone());
+
+        let weak_click = cx.entity().downgrade();
+        let state_dbl = self.app_state.clone();
+        let bangumi_id = item.bangumi_id;
+        let anilist_id = item.base.id;
+
+        let mut row = SubjectRow::new(display_name)
+            .id(("next-season-row", item.base.id))
+            .subject_id(item.bangumi_id)
+            .cover_url(cover_url)
+            .subtitle(Some(SharedString::from(subtitle)))
+            .size(SubjectRowSize::Sm)
+            .selected(idx == self.focused_index)
+            .on_click(move |_, _, cx| {
+                let _ = weak_click.update(cx, |this, cx| {
+                    this.focused_index = idx;
+                    cx.notify();
+                });
+            })
+            .on_double_click(move |_, _, cx| {
+                if let Some(bid) = bangumi_id {
+                    state_dbl.update(cx, |s, cx| {
+                        s.open_subject_detail(bid as i64, cx);
+                    });
+                } else {
+                    let url = format!("https://anilist.co/anime/{anilist_id}");
+                    let _ = state_dbl.read(cx).open_external_url(&url);
+                }
+            });
+
+        if let Some(bid) = item.bangumi_id
+            && let Some(ctype) = self.col_type_map.get(&bid)
+        {
+            row = row.accessory(subject_tag(ctype.label()));
+        }
+        if let Some(eps) = item.base.episodes
+            && eps > 0
+        {
+            row = row.accessory(subject_meta(format!("{eps}话")));
+        }
+        let fmt_label = format_media_type(&item.base.format).to_string();
+        if !fmt_label.is_empty() {
+            row = row.accessory(subject_meta(fmt_label));
+        }
+
+        row.render_with_cache(&self.app_state, cx)
+    }
+
+    fn render_day_tabs(&self, available: &[DayPage], cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_2p5()
+            .pt_2()
+            .pb_1()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(RaycastTokens::line());
+
+        for (i, &page) in available.iter().enumerate() {
+            let is_selected = self.current_day == page;
+            let weak = cx.entity().downgrade();
+            let tab = div()
+                .id(SharedString::from(format!("next-season-tab-{i}")))
+                .px_2p5()
+                .py_1()
+                .rounded(RADIUS_ROW)
+                .cursor_pointer()
+                .bg(if is_selected {
+                    RaycastTokens::accent_soft()
+                } else {
+                    transparent_black()
+                })
+                .hover(move |s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(RaycastTokens::hover())
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_day(page, cx);
+                    });
+                })
+                .child(
+                    Label::new(page.short_label())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_selected {
+                            RaycastTokens::accent()
+                        } else {
+                            RaycastTokens::fg_secondary()
+                        }),
+                );
+
+            bar = bar.child(tab);
+        }
+
+        bar.into_any_element()
     }
 }
 
 impl Render for NextSeasonPage {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().p_5().child(
-            Label::new("新番预告")
-                .text_sm()
-                .text_color(RaycastTokens::fg_secondary()),
-        )
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let season_info = get_next_season_info();
+        let season_label = season_info.label;
+
+        let (is_active_route, filter_text, filter_weekday, copy_with_season) = {
+            let state = self.app_state.read(cx);
+            let params = state.route_params();
+            (
+                *state.route() == Route::NextSeason,
+                params.next_season_filter.clone(),
+                params.next_season_weekday.clone(),
+                state.config().general.copy_title_with_season,
+            )
+        };
+        let is_filtering = !filter_text.is_empty() || !filter_weekday.is_empty();
+
+        let entries = self.entries.as_deref().unwrap_or(&[]);
+        let available_pages = build_available_pages(entries);
+
+        let mut root = v_flex().size_full();
+
+        if is_filtering {
+            let filtered_groups =
+                filter_next_season_entries(entries, &filter_text, &filter_weekday);
+            let total_filtered: usize = filtered_groups.iter().map(|(_, g)| g.len()).sum();
+
+            let mut parts = vec![if filter_text.is_empty() {
+                "筛选".to_string()
+            } else {
+                format!("筛选\"{filter_text}\"")
+            }];
+            if !filter_weekday.is_empty() {
+                let label = DayPage::filter_label(&filter_weekday);
+                if !label.is_empty() {
+                    parts.push(label.to_string());
+                }
+            }
+            parts.push(format!("共 {total_filtered} 条"));
+
+            root = root.child(
+                div()
+                    .px_4()
+                    .py_1p5()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(RaycastTokens::line())
+                    .child(
+                        Label::new(parts.join(" · "))
+                            .text_xs()
+                            .text_color(RaycastTokens::fg_tertiary()),
+                    ),
+            );
+        } else if !available_pages.is_empty() {
+            root = root.child(self.render_day_tabs(&available_pages, cx));
+        }
+
+        let mut scroll_area = div()
+            .id("next-season-scroll-list")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .p_2p5()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        let mut child_count = 0usize;
+        self.rendered_child_indices.clear();
+        let mut displayed_meta: Vec<DisplayedSeasonMeta> = Vec::new();
+
+        if self.is_loading && self.entries.is_none() {
+            scroll_area = scroll_area.child(
+                div().px_1().child(
+                    Label::new("加载中…")
+                        .text_xs()
+                        .text_color(RaycastTokens::fg_tertiary()),
+                ),
+            );
+        } else if let Some(ref err) = self.load_error
+            && self.entries.is_none()
+        {
+            scroll_area = scroll_area.child(
+                div().px_1().mb_2().child(
+                    Label::new(format!("加载出错: {err}"))
+                        .text_xs()
+                        .text_color(RaycastTokens::danger()),
+                ),
+            );
+        } else {
+            if self.load_error.is_some() && self.entries.is_some() {
+                scroll_area = scroll_area.child(
+                    div().px_1().mb_2().child(
+                        Label::new("加载失败，显示缓存数据")
+                            .text_xs()
+                            .text_color(RaycastTokens::fg_tertiary()),
+                    ),
+                );
+                child_count += 1;
+            }
+
+            if !self.is_loading && !is_filtering && self.current_day == DayPage::Tba {
+                scroll_area = scroll_area.child(
+                    div().mb_2().px_1().child(
+                        Label::new("播出日期未定")
+                            .text_xs()
+                            .text_color(RaycastTokens::fg_tertiary()),
+                    ),
+                );
+                child_count += 1;
+            }
+
+            if is_filtering {
+                let filtered_groups =
+                    filter_next_season_entries(entries, &filter_text, &filter_weekday);
+                let total_filtered: usize = filtered_groups.iter().map(|(_, g)| g.len()).sum();
+                self.focused_index = clamp_focus_index(self.focused_index, total_filtered);
+
+                if total_filtered == 0 {
+                    scroll_area = scroll_area.child(
+                        div().px_1().child(
+                            Label::new("无匹配条目")
+                                .text_xs()
+                                .text_color(RaycastTokens::fg_tertiary()),
+                        ),
+                    );
+                } else {
+                    let mut flat_idx = 0usize;
+                    for (day, items) in filtered_groups {
+                        scroll_area = scroll_area.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .mt_2()
+                                .mb_1()
+                                .px_2p5()
+                                .child(
+                                    Label::new(day.full_label())
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(RaycastTokens::fg_tertiary()),
+                                )
+                                .child(
+                                    Label::new(format!("共 {} 部", items.len()))
+                                        .text_xs()
+                                        .text_color(RaycastTokens::fg_tertiary()),
+                                ),
+                        );
+                        child_count += 1;
+
+                        for item in &items {
+                            displayed_meta.push(DisplayedSeasonMeta {
+                                anilist_id: item.base.id,
+                                bangumi_id: item.bangumi_id,
+                                raw_title: item.display_name().to_string(),
+                                external_url: item.external_url(),
+                            });
+                            let row = self.build_season_row(item, flat_idx, &season_label, cx);
+                            self.rendered_child_indices.push(child_count);
+                            scroll_area = scroll_area.child(row);
+                            child_count += 1;
+                            flat_idx += 1;
+                        }
+                    }
+                }
+            } else {
+                let current_items: Vec<SeasonEntry> = match self.current_day {
+                    DayPage::NonTv => entries
+                        .iter()
+                        .filter(|e| e.base.format != "TV")
+                        .cloned()
+                        .collect(),
+                    DayPage::Tba => entries
+                        .iter()
+                        .filter(|e| e.weekday.is_none())
+                        .cloned()
+                        .collect(),
+                    DayPage::Weekday(d) => entries
+                        .iter()
+                        .filter(|e| e.weekday == Some(d))
+                        .cloned()
+                        .collect(),
+                };
+                self.focused_index = clamp_focus_index(self.focused_index, current_items.len());
+
+                scroll_area = scroll_area.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .mb_2()
+                        .px_1()
+                        .child(
+                            Label::new(self.current_day.full_label())
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(RaycastTokens::fg()),
+                        )
+                        .child(
+                            Label::new(format!("{season_label}新番 · 共 {} 部", entries.len()))
+                                .text_xs()
+                                .text_color(RaycastTokens::fg_tertiary()),
+                        ),
+                );
+                child_count += 1;
+
+                if current_items.is_empty() {
+                    scroll_area = scroll_area.child(
+                        div().px_1().child(
+                            Label::new("暂无放送")
+                                .text_xs()
+                                .text_color(RaycastTokens::fg_tertiary()),
+                        ),
+                    );
+                } else {
+                    for (idx, item) in current_items.iter().enumerate() {
+                        displayed_meta.push(DisplayedSeasonMeta {
+                            anilist_id: item.base.id,
+                            bangumi_id: item.bangumi_id,
+                            raw_title: item.display_name().to_string(),
+                            external_url: item.external_url(),
+                        });
+                        let row = self.build_season_row(item, idx, &season_label, cx);
+                        self.rendered_child_indices.push(child_count);
+                        scroll_area = scroll_area.child(row);
+                        child_count += 1;
+                    }
+                }
+            }
+        }
+
+        self.sync_shortcuts(
+            &displayed_meta,
+            &available_pages,
+            is_filtering,
+            copy_with_season,
+            is_active_route,
+            cx,
+        );
+
+        let scroll_wrapper = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(scroll_area)
+            .vertical_scrollbar(&self.scroll_handle);
+
+        root.child(scroll_wrapper).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bangumini_core::models::{NextSeasonStartDate, NextSeasonTitle};
+
+    use super::*;
+
+    fn make_entry(
+        id: u64,
+        native: &str,
+        romaji: &str,
+        name_cn: Option<&str>,
+        bangumi_id: Option<u64>,
+        format: &str,
+        airing_at: Option<i64>,
+        start_date: NextSeasonStartDate,
+    ) -> SeasonEntry {
+        let base = NextSeasonItem {
+            id,
+            title: NextSeasonTitle {
+                native: native.to_string(),
+                romaji: romaji.to_string(),
+            },
+            cover: String::new(),
+            start_date,
+            airing_at,
+            episode: Some(1),
+            episodes: Some(12),
+            format: format.to_string(),
+        };
+        SeasonEntry {
+            weekday: get_weekday(&base),
+            name_cn: name_cn.map(str::to_string),
+            bangumi_id,
+            base,
+        }
+    }
+
+    #[test]
+    fn weekday_extraction_date_formatting_and_aired_filter() {
+        // 2027-01-03 15:00:00 UTC is Sunday (0)
+        let sunday_ts = NaiveDate::from_ymd_opt(2027, 1, 3)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
+        let item_airing = NextSeasonItem {
+            id: 1,
+            title: NextSeasonTitle::default(),
+            cover: String::new(),
+            start_date: NextSeasonStartDate {
+                year: 2027,
+                month: 1,
+                day: Some(3),
+            },
+            airing_at: Some(sunday_ts),
+            episode: Some(1),
+            episodes: Some(12),
+            format: "TV".to_string(),
+        };
+        assert_eq!(get_weekday(&item_airing), Some(0));
+        assert_eq!(format_airing_subtitle(&item_airing, "2027 冬季"), "1月3日 15:00");
+        assert!(!is_aired_at(&item_airing, (sunday_ts - 60) * 1000));
+        assert!(is_aired_at(&item_airing, (sunday_ts + 60) * 1000));
+
+        // 2027-01-04 without airingAt -> Monday (1)
+        let item_date_only = NextSeasonItem {
+            id: 2,
+            start_date: NextSeasonStartDate {
+                year: 2027,
+                month: 1,
+                day: Some(4),
+            },
+            airing_at: None,
+            ..Default::default()
+        };
+        assert_eq!(get_weekday(&item_date_only), Some(1));
+        assert_eq!(format_date(&item_date_only, "2027 冬季"), "1月4日");
+
+        let item_tba = NextSeasonItem {
+            id: 3,
+            start_date: NextSeasonStartDate {
+                year: 2027,
+                month: 1,
+                day: None,
+            },
+            airing_at: None,
+            ..Default::default()
+        };
+        assert_eq!(get_weekday(&item_tba), None);
+        assert_eq!(format_date(&item_tba, "2027 冬季"), "2027年1月");
+    }
+
+    #[test]
+    fn available_pages_cycling_earliest_day_and_filtering() {
+        let mon_ts = NaiveDate::from_ymd_opt(2027, 1, 4)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let sun_ts = NaiveDate::from_ymd_opt(2027, 1, 10)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
+        let entries = vec![
+            make_entry(
+                10,
+                "劇場版 テスト",
+                "Gekijouban Test",
+                Some("剧场版测试"),
+                Some(5001),
+                "MOVIE",
+                Some(sun_ts),
+                NextSeasonStartDate {
+                    year: 2027,
+                    month: 1,
+                    day: Some(10),
+                },
+            ),
+            make_entry(
+                20,
+                "葬送のフリーレン",
+                "Sousou no Frieren",
+                Some("葬送的芙莉莲"),
+                Some(5002),
+                "TV",
+                Some(mon_ts),
+                NextSeasonStartDate {
+                    year: 2027,
+                    month: 1,
+                    day: Some(4),
+                },
+            ),
+            make_entry(
+                30,
+                "未定アニメ",
+                "Mitei Anime",
+                None,
+                None,
+                "TV",
+                None,
+                NextSeasonStartDate {
+                    year: 2027,
+                    month: 1,
+                    day: None,
+                },
+            ),
+        ];
+
+        // 可用分页顺序：周一..周六 -> 周日 -> 未定 -> 非TV
+        let pages = build_available_pages(&entries);
+        assert_eq!(
+            pages,
+            vec![
+                DayPage::Weekday(1),
+                DayPage::Weekday(0),
+                DayPage::Tba,
+                DayPage::NonTv
+            ]
+        );
+        assert_eq!(
+            step_available_page(&pages, DayPage::Weekday(1), -1),
+            DayPage::NonTv
+        );
+        assert_eq!(
+            step_available_page(&pages, DayPage::NonTv, 1),
+            DayPage::Weekday(1)
+        );
+
+        // 最早开播日为周一 (mon_ts < sun_ts)
+        assert_eq!(earliest_entry_day(&entries), DayPage::Weekday(1));
+
+        // 筛选：pinyin 首字母
+        let by_pinyin = filter_next_season_entries(&entries, "zsdfll", "");
+        assert_eq!(by_pinyin.len(), 1);
+        assert_eq!(by_pinyin[0].0, DayPage::Weekday(1));
+        assert_eq!(by_pinyin[0].1[0].base.id, 20);
+
+        // 筛选：非TV
+        let nontv = filter_next_season_entries(&entries, "", "nontv");
+        assert_eq!(nontv.len(), 1);
+        assert_eq!(nontv[0].1[0].base.id, 10);
+
+        // 筛选：TBA
+        let tba = filter_next_season_entries(&entries, "", "tba");
+        assert_eq!(tba.len(), 1);
+        assert_eq!(tba[0].0, DayPage::Tba);
+        assert_eq!(tba[0].1[0].base.id, 30);
+
+        // 全部筛选分组顺序：0..=6 在前，tba 在后
+        let all = filter_next_season_entries(&entries, "", "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0, DayPage::Weekday(0));
+        assert_eq!(all[1].0, DayPage::Weekday(1));
+        assert_eq!(all[2].0, DayPage::Tba);
+
+        // 未匹配时跳 AniList，已匹配跳 Bangumi
+        assert_eq!(entries[0].external_url(), "https://bgm.tv/subject/5001");
+        assert_eq!(entries[2].external_url(), "https://anilist.co/anime/30");
     }
 }
