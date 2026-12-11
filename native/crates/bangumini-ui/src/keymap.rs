@@ -37,6 +37,7 @@ pub struct ShortcutContext {
     pub meta: bool,
     pub alt: bool,
     pub shift: bool,
+    pub is_held: bool,
     pub is_input: bool,
     pub is_text_input: bool,
     pub is_select: bool,
@@ -66,6 +67,7 @@ impl ShortcutContext {
             meta,
             alt: keystroke.modifiers.alt,
             shift: keystroke.modifiers.shift,
+            is_held: event.is_held,
             is_input,
             is_text_input,
             is_select,
@@ -726,5 +728,83 @@ mod tests {
         assert!(ctx.text_input_has_value);
         assert!(!ctx.in_airing_offset_control);
         assert!(ctx.is_ime_composing);
+        assert!(!ctx.is_held);
+    }
+
+    #[test]
+    fn ctrl_arrow_capture_stops_bubble_and_ignores_is_held() {
+        let reg = Rc::new(RefCell::new(TestRegistry::new()));
+        let nav_hits = Rc::new(Cell::new(0usize));
+        let child_hits = Rc::new(Cell::new(0usize));
+
+        let mut capture_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let hits = nav_hits.clone();
+            capture_handle.sync(
+                vec![ShortcutBinding::new(
+                    ShortcutSpec::keys(["ArrowUp", "ArrowDown"])
+                        .with_mod(true)
+                        .with_alt(false)
+                        .with_shift(false)
+                        .stop_propagation(true)
+                        .when(|ctx| !ctx.is_held),
+                    Rc::new(move |_| hits.set(hits.get() + 1)),
+                )],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Capture,
+                    priority: PRIORITY_LAYOUT,
+                },
+            );
+        }
+
+        let mut bubble_handle = ShortcutRegistrationHandle::new(reg.clone());
+        {
+            let hits = child_hits.clone();
+            bubble_handle.sync(
+                vec![ShortcutBinding::new(
+                    ShortcutSpec::any().stop_propagation(true),
+                    Rc::new(move |_| hits.set(hits.get() + 1)),
+                )],
+                ShortcutOptions {
+                    enabled: true,
+                    phase: KeyPhase::Bubble,
+                    priority: PRIORITY_PAGE,
+                },
+            );
+        }
+
+        let fresh_ev = KeyDownEvent {
+            keystroke: Keystroke::parse("ctrl-down").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let fresh_ctx = ShortcutContext::from_gpui_event(&fresh_ev, true, false, false, false);
+        assert!(!fresh_ctx.is_held);
+        dispatch_key(&reg.borrow(), &fresh_ctx);
+        assert_eq!(nav_hits.get(), 1);
+        assert_eq!(child_hits.get(), 0);
+
+        // Held repeat must be ignored by Ctrl+ArrowUp/Down capture binding
+        let held_ev = KeyDownEvent {
+            keystroke: Keystroke::parse("ctrl-up").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        let held_ctx = ShortcutContext::from_gpui_event(&held_ev, false, false, false, false);
+        assert!(held_ctx.is_held);
+        dispatch_key(&reg.borrow(), &held_ctx);
+        assert_eq!(nav_hits.get(), 1);
+
+        // Alt+Ctrl+Down must not trigger tab cycling
+        let alt_ctx = ShortcutContext {
+            key: "ArrowDown".to_string(),
+            mod_pressed: true,
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        dispatch_key(&reg.borrow(), &alt_ctx);
+        assert_eq!(nav_hits.get(), 1);
     }
 }

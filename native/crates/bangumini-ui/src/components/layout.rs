@@ -9,21 +9,21 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, label::Label, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext, Context, Entity, Focusable as _,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div,
-    img, px, transparent_black,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div, img, px,
+    transparent_black,
 };
 
 use crate::app_state::{AppState, Route};
-use crate::components::{CustomSelectButton, FetchIndicator};
+use crate::components::CustomSelectButton;
+use crate::components::fetch_indicator::{FetchIndicatorView, FetchingBar};
 use crate::image_cache::decode_render_image;
 use crate::theme::{
     RADIUS_CARD, RADIUS_ROW, RaycastTokens, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
@@ -138,7 +138,10 @@ fn key_hint(key: &'static str, label: &'static str) -> AnyElement {
 pub struct LayoutView {
     app_state: Entity<AppState>,
     search_input: Entity<InputState>,
+    fetch_indicator: Entity<FetchIndicatorView>,
+    fetching_bar: Entity<FetchingBar>,
     last_synced_route: RefCell<Option<Route>>,
+    last_synced_placeholder: RefCell<&'static str>,
     last_synced_filter: RefCell<String>,
     suppress_input_sync: Rc<Cell<bool>>,
     search_query_dirty: Rc<Cell<bool>>,
@@ -148,6 +151,8 @@ pub struct LayoutView {
 impl LayoutView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选收藏…"));
+        let fetch_indicator = cx.new(|cx| FetchIndicatorView::new(app_state.clone(), cx));
+        let fetching_bar = cx.new(|cx| FetchingBar::new(app_state.clone(), cx));
         let suppress_input_sync = Rc::new(Cell::new(false));
         let search_query_dirty = Rc::new(Cell::new(false));
 
@@ -186,15 +191,25 @@ impl LayoutView {
         );
         let _ = last_filter_cell;
 
-        Self {
+        cx.observe_in(&app_state, window, |this, _, window, cx| {
+            this.sync_route_input(window, cx);
+        })
+        .detach();
+
+        let mut layout = Self {
             app_state,
             search_input,
+            fetch_indicator,
+            fetching_bar,
             last_synced_route: RefCell::new(None),
+            last_synced_placeholder: RefCell::new("筛选收藏…"),
             last_synced_filter: RefCell::new(String::new()),
             suppress_input_sync,
             search_query_dirty,
             _input_sub: input_sub,
-        }
+        };
+        layout.sync_route_input(window, cx);
+        layout
     }
 
     /// 供根视图查询 `/search` 输入框是否存在尚未按回车提交的变更关键词。
@@ -220,7 +235,7 @@ impl LayoutView {
         handle.focus(window, cx);
     }
 
-    /// 在渲染布局前与 `AppState` 同步路由、占位提示及筛选值（不打断用户输入）。
+    /// 在 `AppState` 变更观察回调中同步路由、占位提示及筛选值（避免在 `render()` 内修改状态触发二次绘制）。
     pub fn sync_route_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (route, expected_filter) = {
             let state = self.app_state.read(cx);
@@ -238,25 +253,41 @@ impl LayoutView {
             *self.last_synced_route.borrow_mut() = Some(route.clone());
             *self.last_synced_filter.borrow_mut() = expected_filter.clone();
             let placeholder = route_placeholder(&route);
+            let need_placeholder = *self.last_synced_placeholder.borrow() != placeholder;
+            let need_value = self.search_input.read(cx).value().as_str() != expected_filter;
 
-            self.suppress_input_sync.set(true);
-            self.search_input.update(cx, |inp, cx| {
-                inp.set_placeholder(placeholder, window, cx);
-                inp.set_value(expected_filter.clone(), window, cx);
-            });
-            self.suppress_input_sync.set(false);
+            if need_placeholder || need_value {
+                if need_placeholder {
+                    *self.last_synced_placeholder.borrow_mut() = placeholder;
+                }
+                self.suppress_input_sync.set(true);
+                self.search_input.update(cx, |inp, cx| {
+                    if need_placeholder {
+                        inp.set_placeholder(placeholder, window, cx);
+                    }
+                    if need_value {
+                        inp.set_value(expected_filter.clone(), window, cx);
+                    }
+                });
+                self.suppress_input_sync.set(false);
+            }
             self.search_query_dirty.set(false);
 
             if !matches!(route, Route::Settings | Route::Login | Route::SubjectDetail(_)) {
-                self.search_input.focus_handle(cx).focus(window, cx);
+                let focus_handle = self.search_input.focus_handle(cx);
+                if !focus_handle.is_focused(window) {
+                    focus_handle.focus(window, cx);
+                }
             }
         } else if external_filter_changed && route != Route::Search {
             *self.last_synced_filter.borrow_mut() = expected_filter.clone();
-            self.suppress_input_sync.set(true);
-            self.search_input.update(cx, |inp, cx| {
-                inp.set_value(expected_filter, window, cx);
-            });
-            self.suppress_input_sync.set(false);
+            if self.search_input.read(cx).value().as_str() != expected_filter {
+                self.suppress_input_sync.set(true);
+                self.search_input.update(cx, |inp, cx| {
+                    inp.set_value(expected_filter, window, cx);
+                });
+                self.suppress_input_sync.set(false);
+            }
         } else if route == Route::Search {
             let cur = self.search_input.read(cx).value().to_string();
             let trimmed = cur.trim();
@@ -550,14 +581,13 @@ impl LayoutView {
             header = header.child(input_wrap).child(select_btn);
         }
 
-        let indicator = FetchIndicator::from_app_state(state).into_element();
         header = header.child(
             h_flex()
                 .ml_auto()
                 .mr_10()
                 .flex_shrink_0()
                 .items_center()
-                .child(indicator),
+                .child(self.fetch_indicator.clone()),
         );
 
         header.into_any_element()
@@ -621,30 +651,6 @@ impl LayoutView {
         }
 
         footer.into_any_element()
-    }
-
-    fn render_fetching_bar(&self) -> AnyElement {
-        let shimmer = div()
-            .h_full()
-            .w(px(260.0))
-            .bg(RaycastTokens::accent())
-            .with_animation(
-                "layout-fetching-shimmer",
-                Animation::new(Duration::from_millis(1200)).repeat_synced(),
-                |this, delta| {
-                    let left = -260.0 + delta * (960.0 + 260.0);
-                    this.ml(px(left))
-                },
-            );
-
-        div()
-            .flex_shrink_0()
-            .h(px(2.0))
-            .w_full()
-            .overflow_hidden()
-            .bg(RaycastTokens::line())
-            .child(shimmer)
-            .into_any_element()
     }
 
     fn render_filter_palette(&self, state: &AppState) -> Option<AnyElement> {
@@ -796,7 +802,6 @@ impl LayoutView {
     ) -> AnyElement {
         let state = self.app_state.read(cx);
         let collapsed = state.config().ui.sidebar_collapsed;
-        let is_fetching = state.is_fetching();
         let route = state.route().clone();
 
         let sidebar = self.render_sidebar(state, collapsed);
@@ -804,17 +809,14 @@ impl LayoutView {
         let footer = self.render_footer(&route);
         let palette = self.render_filter_palette(state);
 
-        let mut main_col = v_flex()
+        let main_col = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(header)
-            .child(div().flex_1().min_h_0().overflow_hidden().child(content));
-
-        if is_fetching {
-            main_col = main_col.child(self.render_fetching_bar());
-        }
-        main_col = main_col.child(footer);
+            .child(div().flex_1().min_h_0().overflow_hidden().child(content))
+            .child(self.fetching_bar.clone())
+            .child(footer);
 
         let mut root = div()
             .relative()
@@ -838,7 +840,6 @@ impl LayoutView {
 
 impl Render for LayoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_route_input(window, cx);
         self.render_with_content(div().into_any_element(), None, window, cx)
     }
 }

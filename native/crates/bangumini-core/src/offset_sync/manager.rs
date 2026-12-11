@@ -719,6 +719,9 @@ impl OffsetSyncManager {
         let _ = self.resolve_runtime();
         let (version, patch) = {
             let mut guard = self.inner.lock().unwrap();
+            if guard.status.account.as_deref() == account && guard.status.ready {
+                return Ok(());
+            }
             let version = guard.invalidate();
             guard.config = None;
             guard.enabled_change_pending = false;
@@ -2549,5 +2552,57 @@ mod tests {
         wait_for(|| retry_mgr.snapshot().enabled && remote2.reads.load(Ordering::SeqCst) >= 2)
             .await;
         retry_mgr.dispose();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_account_set_account_is_noop_without_ready_false_transition() {
+        let disk = Arc::new(MockAccountDisk::default());
+        let account_store = Arc::new(AiringOffsetAccountStore::new(disk));
+        let configs = Arc::new(MapConfigProvider::new());
+        let remote = Arc::new(MockRemoteState::default());
+        let manager = OffsetSyncManager::new(OffsetSyncManagerOptions {
+            local: account_store,
+            configs,
+            storage_factory: Arc::new(MockStorageFactory { remote }),
+            new_revision: Arc::new(new_revision_uuid),
+            now_ms: Arc::new(|| 100),
+            debounce: Duration::from_millis(10),
+            retry_delays: vec![Duration::from_millis(20)],
+            timeout: Duration::from_secs(5),
+            runtime: Some(Handle::current()),
+        });
+
+        manager.set_account(Some("alice")).await.unwrap();
+        assert_eq!(manager.snapshot().account.as_deref(), Some("alice"));
+        assert!(manager.snapshot().ready);
+
+        let observed_ready_states = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = observed_ready_states.clone();
+        let mgr_for_sub = manager.clone();
+        let sub_id = manager.subscribe(move || {
+            observed_clone
+                .lock()
+                .unwrap()
+                .push(mgr_for_sub.snapshot().ready);
+        });
+        let rev_before = manager.status_revision();
+
+        manager.set_account(Some("alice")).await.unwrap();
+        assert_eq!(manager.status_revision(), rev_before);
+        assert!(observed_ready_states.lock().unwrap().is_empty());
+        assert!(manager.snapshot().ready);
+
+        manager.unsubscribe(sub_id);
+
+        // Switching to None becomes ready, and repeating None is also a no-op
+        manager.set_account(None).await.unwrap();
+        assert_eq!(manager.snapshot().account, None);
+        assert!(manager.snapshot().ready);
+        let rev_none = manager.status_revision();
+        manager.set_account(None).await.unwrap();
+        assert_eq!(manager.status_revision(), rev_none);
+        assert!(manager.snapshot().ready);
+
+        manager.dispose();
     }
 }

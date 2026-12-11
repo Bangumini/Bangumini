@@ -5,8 +5,8 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, IntoElement, ParentElement, SharedString, Styled,
-    div, px,
+    Animation, AnimationExt as _, AnyElement, Context, Entity, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, div, px,
 };
 
 use crate::app_state::AppState;
@@ -78,6 +78,92 @@ impl FetchIndicator {
                     .text_xs()
                     .text_color(RaycastTokens::fg_tertiary()),
             )
+            .into_any_element()
+    }
+}
+
+/// 独立视图实体版本的顶栏加载指示器：60fps 呼吸/扫光动画仅作用于本小视图，不触发根视图重绘。
+pub struct FetchIndicatorView {
+    active: bool,
+    label: SharedString,
+}
+
+impl FetchIndicatorView {
+    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let initial = FetchIndicator::from_app_state(app_state.read(cx));
+        cx.observe(&app_state, |this, state_ent, cx| {
+            let next = FetchIndicator::from_app_state(state_ent.read(cx));
+            if next.active != this.active || (next.active && next.label != this.label) {
+                this.active = next.active;
+                this.label = next.label;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        Self {
+            active: initial.active,
+            label: initial.label,
+        }
+    }
+}
+
+impl Render for FetchIndicatorView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.active {
+            return div().into_any_element();
+        }
+        FetchIndicator::with_label(true, self.label.clone()).into_element()
+    }
+}
+
+/// 独立视图实体版本的底部 2px 请求进度条：60fps 平移动画仅作用于本视图，不触发 `BanguminiRootView` 重绘。
+pub struct FetchingBar {
+    active: bool,
+}
+
+impl FetchingBar {
+    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let active = app_state.read(cx).is_fetching();
+        cx.observe(&app_state, |this, state_ent, cx| {
+            let next = state_ent.read(cx).is_fetching();
+            if next != this.active {
+                this.active = next;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        Self { active }
+    }
+}
+
+impl Render for FetchingBar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.active {
+            return div().h_0().flex_shrink_0().into_any_element();
+        }
+
+        let shimmer = div()
+            .h_full()
+            .w(px(260.0))
+            .bg(RaycastTokens::accent())
+            .with_animation(
+                "layout-fetching-shimmer",
+                Animation::new(Duration::from_millis(1200)).repeat_synced(),
+                |this, delta| {
+                    let left = -260.0 + delta * (960.0 + 260.0);
+                    this.ml(px(left))
+                },
+            );
+
+        div()
+            .flex_shrink_0()
+            .h(px(2.0))
+            .w_full()
+            .overflow_hidden()
+            .bg(RaycastTokens::line())
+            .child(shimmer)
             .into_any_element()
     }
 }

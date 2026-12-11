@@ -58,12 +58,21 @@ pub struct ShortcutRecorder {
     focus_handle: FocusHandle,
     recording: bool,
     error: Option<String>,
+    last_rendered_accel: String,
+    last_rendered_enabled: bool,
     recording_barrier_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
 impl ShortcutRecorder {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let keymap = app_state.read(cx).keymap().clone();
+        let (keymap, last_rendered_accel, last_rendered_enabled) = {
+            let state = app_state.read(cx);
+            (
+                state.keymap().clone(),
+                state.config().shortcut.accelerator.clone(),
+                state.is_shortcut_enabled_runtime(),
+            )
+        };
         let recording_barrier_handle = ShortcutRegistrationHandle::new(keymap);
         cx.observe(&app_state, |this, state, cx| {
             this.on_app_state_changed(&state, cx);
@@ -75,6 +84,8 @@ impl ShortcutRecorder {
             focus_handle: cx.focus_handle(),
             recording: false,
             error: None,
+            last_rendered_accel,
+            last_rendered_enabled,
             recording_barrier_handle,
         }
     }
@@ -90,18 +101,32 @@ impl ShortcutRecorder {
     }
 
     fn on_app_state_changed(&mut self, state_ent: &Entity<AppState>, cx: &mut Context<Self>) {
+        let (in_settings, accel, enabled, recorded_event) = {
+            let state = state_ent.read(cx);
+            (
+                *state.route() == Route::Settings,
+                state.config().shortcut.accelerator.clone(),
+                state.is_shortcut_enabled_runtime(),
+                state.last_recorded_hotkey().cloned(),
+            )
+        };
+
         if !self.recording {
-            cx.notify();
+            if in_settings
+                && (accel != self.last_rendered_accel || enabled != self.last_rendered_enabled)
+            {
+                self.last_rendered_accel = accel;
+                self.last_rendered_enabled = enabled;
+                cx.notify();
+            }
             return;
         }
 
-        let in_settings = *state_ent.read(cx).route() == Route::Settings;
         if !in_settings {
             self.stop_if_recording(cx);
             return;
         }
 
-        let recorded_event = state_ent.read(cx).last_recorded_hotkey().cloned();
         if let Some(ev) = recorded_event {
             self.recording = false;
             self.recording_barrier_handle.unregister();
@@ -210,6 +235,8 @@ impl Render for ShortcutRecorder {
         let state = self.app_state.read(cx);
         let accelerator = state.config().shortcut.accelerator.clone();
         let enabled = state.is_shortcut_enabled_runtime();
+        self.last_rendered_accel = accelerator.clone();
+        self.last_rendered_enabled = enabled;
 
         let display = if self.recording {
             "按下快捷键…  (Esc 取消)".to_string()

@@ -750,9 +750,6 @@ impl Render for AiringOffsetSyncSettings {
 
         let mut container = v_flex()
             .gap_3()
-            .on_key_down(cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-            }))
             .child(header);
 
         if expanded {

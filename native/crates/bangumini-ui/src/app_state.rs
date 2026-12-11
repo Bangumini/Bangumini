@@ -25,9 +25,10 @@ use bangumini_core::api::{
 use bangumini_core::auth::{AuthDiagnosticsLogger, AuthEvent, AuthSessionManager};
 use bangumini_core::cache::{
     AutoRefreshGate, AutoRefreshLifecycle, CALENDAR_CACHE_KEY, CollectionsRefreshResult,
-    CollectionsRefreshToast, CollectionsRefreshTrigger, ForceWindow, SqliteCache,
-    StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms, diff_calendar,
-    diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
+    CollectionsRefreshToast, CollectionsRefreshTrigger, EPISODES_CACHE_MAX_AGE, ForceWindow,
+    SqliteCache, StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms,
+    diff_calendar, diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
+    get_episode_cache_key, get_preferred_subject_cover_url,
 };
 use bangumini_core::config::{
     WebView2MigrationOutcome, load_native_config_or_default, migrate_from_webview2,
@@ -36,8 +37,8 @@ use bangumini_core::config::{
 use bangumini_core::domain::airing_offset::AiringOffsets;
 use bangumini_core::models::{
     AiringCacheRecord, CalendarItem, CollectionType, CompleteProgressTaskPayload,
-    DEFAULT_SHORTCUT_ACCELERATOR, Episode, NativeConfig, OffsetSyncConfig, OffsetSyncPhase,
-    OffsetSyncStatus, PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload,
+    DEFAULT_SHORTCUT_ACCELERATOR, Episode, EpisodeScheduleCache, NativeConfig, OffsetSyncConfig,
+    OffsetSyncPhase, OffsetSyncStatus, PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload,
     SetProgressTaskPayload, Subject, UserCollection,
 };
 use bangumini_core::offset_sync::{
@@ -69,9 +70,10 @@ use bangumini_platform::oauth_server::OAuthServer;
 use bangumini_platform::paths::AppPaths;
 use bangumini_platform::toast::PlatformNotifier;
 use bangumini_platform::win32_window::WindowVisibilityState;
-use gpui_kit::{App, Context, FocusHandle, SharedString, Window};
+use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, SharedString, Window};
 use serde_json::json;
 
+use crate::components::cached_image::CoverUpdateBus;
 use crate::image_cache::{CoverImageCache, delete_cached_files};
 use crate::keymap::GpuiKeymap;
 
@@ -176,6 +178,7 @@ enum AppSignal {
     AuthInvalidated { revision: u64 },
     QueueChanged,
     TaskEvent(CollectionTaskEvent),
+    CollectionSynced(UserCollection),
     OffsetsChanged,
     OffsetSyncStatusChanged,
     AutoRefreshRequested,
@@ -271,7 +274,9 @@ impl CollectionTaskObserver for SignalTaskObserver {
         if let Ok(mut map) = self.synced_collections.lock() {
             map.insert(visible_collection.subject_id, visible_collection.clone());
         }
-        let _ = self.tx.try_send(AppSignal::Notify);
+        let _ = self
+            .tx
+            .try_send(AppSignal::CollectionSynced(visible_collection.clone()));
     }
 
     fn on_task_ignored(&self, _task: &CollectionTask) {
@@ -336,6 +341,13 @@ pub struct AppState {
     visibility_state: Arc<WindowVisibilityState>,
     notifier: Arc<PlatformNotifier>,
     cover_cache: Arc<CoverImageCache>,
+    cover_bus: Entity<CoverUpdateBus>,
+    subject_cover_urls: HashMap<u64, Option<String>>,
+    subject_cover_in_flight: HashSet<u64>,
+    collection_status_base: HashMap<u64, CollectionType>,
+    collection_status_map: HashMap<u64, CollectionType>,
+    episode_checked_at: HashMap<u64, u64>,
+    last_collections_landed_at: HashMap<u8, i64>,
     shell_tx: Sender<ShellAction>,
     signal_tx: Sender<AppSignal>,
     keymap: Rc<RefCell<GpuiKeymap>>,
@@ -473,6 +485,7 @@ impl AppState {
             db.clone(),
             proxy_holder.clone(),
         ));
+        let cover_bus = cx.new(|_| CoverUpdateBus::default());
 
         let cached_username = initial_config.cached_username.clone().unwrap_or_default();
         let initial_offsets = offset_store.offsets_snapshot();
@@ -543,6 +556,13 @@ impl AppState {
             visibility_state,
             notifier,
             cover_cache,
+            cover_bus,
+            subject_cover_urls: HashMap::new(),
+            subject_cover_in_flight: HashSet::new(),
+            collection_status_base: HashMap::new(),
+            collection_status_map: HashMap::new(),
+            episode_checked_at: HashMap::new(),
+            last_collections_landed_at: HashMap::new(),
             shell_tx,
             signal_tx: signal_tx.clone(),
             keymap: Rc::new(RefCell::new(GpuiKeymap::new())),
@@ -628,10 +648,17 @@ impl AppState {
                 self.authenticated = self.auth_manager.is_logged_in();
                 self.username = self.resolved_username();
                 self.collections_memory.clear();
+                self.collection_status_base.clear();
+                self.collection_status_map.clear();
+                self.episode_checked_at.clear();
+                self.last_collections_landed_at.clear();
                 self.username_lookup_failed = false;
                 if self.authenticated {
                     if self.route == Route::Login {
                         self.route = Route::Collections;
+                    }
+                    if !self.username.is_empty() {
+                        self.hydrate_in_memory_caches(cx);
                     }
                     self.ensure_username_and_account_sync(cx);
                     self.kick_collection_worker(cx);
@@ -643,6 +670,10 @@ impl AppState {
                 self.authenticated = false;
                 self.username.clear();
                 self.collections_memory.clear();
+                self.collection_status_base.clear();
+                self.collection_status_map.clear();
+                self.episode_checked_at.clear();
+                self.last_collections_landed_at.clear();
                 self.route = Route::Login;
                 self.nav_stack.clear();
                 let sync = self.offset_sync.clone();
@@ -656,10 +687,22 @@ impl AppState {
                 if self.queue_snapshot.is_empty() {
                     self.sync_queue_expanded = false;
                 }
+                self.rebuild_collection_status_map();
                 cx.notify();
             }
             AppSignal::TaskEvent(_event) => {
                 self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+                self.rebuild_collection_status_map();
+                cx.notify();
+            }
+            AppSignal::CollectionSynced(col) => {
+                self.collection_status_base
+                    .insert(col.subject_id, col.collection_type);
+                self.seed_subject_cover_url(
+                    col.subject_id,
+                    get_preferred_subject_cover_url(&col.subject.images).map(str::to_string),
+                );
+                self.rebuild_collection_status_map();
                 cx.notify();
             }
             AppSignal::OffsetsChanged => {
@@ -714,46 +757,95 @@ impl AppState {
         let diagnostics = self.diagnostics.clone();
 
         cx.spawn(async move |weak, cx| {
-            // 1. WebView2 localStorage 一次性无感迁移 + AuthSessionManager 初始化 + 过期缓存清理
-            let (migration, auth_res, expired_paths) = runtime
-                .spawn(async move {
-                    let migration =
-                        migrate_from_webview2(&paths.webview2_migration_paths(), cred_store.as_ref())
-                            .await;
-                    let cfg = migration.config().clone();
-                    proxy_holder.set(Some(cfg.proxy.clone()));
-                    set_fullscreen_suppress_enabled(cfg.shortcut.fullscreen_suppress);
+            // 1. WebView2 localStorage 一次性无感迁移 + AuthSessionManager 初始化 + 过期缓存清理 + 异步预热内存缓存
+            let (migration, auth_res, expired_paths, preload_uname, preloaded_cols, preloaded_eps) =
+                runtime
+                    .spawn(async move {
+                        let migration = migrate_from_webview2(
+                            &paths.webview2_migration_paths(),
+                            cred_store.as_ref(),
+                        )
+                        .await;
+                        let cfg = migration.config().clone();
+                        proxy_holder.set(Some(cfg.proxy.clone()));
+                        set_fullscreen_suppress_enabled(cfg.shortcut.fullscreen_suppress);
 
-                    let auth_res = auth_manager.initialize().await;
-                    if let WebView2MigrationOutcome::FailedFallback { .. } = &migration {
-                        diagnostics.record_auth_event(
-                            DiagnosticSource::Frontend,
-                            "session.started",
-                            json!({
-                                "hasToken": auth_manager.is_logged_in(),
-                                "hasRefreshToken": false,
-                                "hasExpiresAt": false,
-                            }),
-                        );
-                    }
+                        let auth_res = auth_manager.initialize().await;
+                        if let WebView2MigrationOutcome::FailedFallback { .. } = &migration {
+                            diagnostics.record_auth_event(
+                                DiagnosticSource::Frontend,
+                                "session.started",
+                                json!({
+                                    "hasToken": auth_manager.is_logged_in(),
+                                    "hasRefreshToken": false,
+                                    "hasExpiresAt": false,
+                                }),
+                            );
+                        }
 
-                    let expired = db.cleanup_expired_cache().unwrap_or_default();
-                    if !expired.is_empty() {
-                        delete_cached_files(&paths.covers_dir, expired.clone()).await;
-                    }
-                    (migration, auth_res, expired.len())
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    (
-                        WebView2MigrationOutcome::FailedFallback {
-                            config: NativeConfig::default(),
-                            error: e.to_string(),
-                        },
-                        Ok(()),
-                        0,
-                    )
-                });
+                        let expired = db.cleanup_expired_cache().unwrap_or_default();
+                        if !expired.is_empty() {
+                            delete_cached_files(&paths.covers_dir, expired.clone()).await;
+                        }
+
+                        let preload_uname = if auth_manager.is_logged_in() {
+                            let u = auth_manager.get_username();
+                            if !u.is_empty() {
+                                u
+                            } else {
+                                cfg.cached_username.clone().unwrap_or_default()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let (preloaded_cols, preloaded_eps) = if !preload_uname.is_empty() {
+                            let cols = db
+                                .read_all_cached_collections(&preload_uname)
+                                .unwrap_or_default();
+                            let keys: Vec<String> = cols
+                                .iter()
+                                .map(|c| get_episode_cache_key(c.subject_id))
+                                .collect();
+                            let ep_map = db
+                                .read_cached_values::<EpisodeScheduleCache>(&keys)
+                                .unwrap_or_default();
+                            let eps: Vec<(u64, u64)> = cols
+                                .iter()
+                                .filter_map(|c| {
+                                    let k = get_episode_cache_key(c.subject_id);
+                                    ep_map
+                                        .get(&k)
+                                        .map(|rec| (c.subject_id, rec.checked_at.max(0) as u64))
+                                })
+                                .collect();
+                            (cols, eps)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+
+                        (
+                            migration,
+                            auth_res,
+                            expired.len(),
+                            preload_uname,
+                            preloaded_cols,
+                            preloaded_eps,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            WebView2MigrationOutcome::FailedFallback {
+                                config: NativeConfig::default(),
+                                error: e.to_string(),
+                            },
+                            Ok(()),
+                            0,
+                            String::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    });
             let _ = expired_paths;
 
             let _ = weak.update(cx, |this, cx| {
@@ -782,6 +874,11 @@ impl AppState {
                 this.username = this.resolved_username();
 
                 if this.authenticated {
+                    if !this.username.is_empty() && this.username == preload_uname {
+                        this.apply_hydrated_caches(&preloaded_cols, &preloaded_eps);
+                    } else if !this.username.is_empty() {
+                        this.hydrate_in_memory_caches(cx);
+                    }
                     this.route = Route::Collections;
                     this.ensure_username_and_account_sync(cx);
                     this.kick_collection_worker(cx);
@@ -793,7 +890,17 @@ impl AppState {
                     });
                 }
 
-                this.auto_refresh_lifecycle.start(true, current_time_ms());
+                let now = current_time_ms();
+                this.auto_refresh_lifecycle.start(true, now);
+                if this.authenticated
+                    && this.route == Route::Collections
+                    && !this.username.is_empty()
+                {
+                    // 首屏将由 CollectionsPage 发起单次 Doing + 日历 SWR，消费本次启动排队以免重复并发拉取
+                    let _ = this.auto_refresh_lifecycle.consume();
+                    let scope = format!("{}:{}", this.username, CollectionType::Doing.as_u8());
+                    this.auto_refresh_gate.mark_started(&scope, now);
+                }
                 this.maybe_auto_check_update(cx);
                 cx.notify();
             });
@@ -855,19 +962,26 @@ impl AppState {
                 } else {
                     fetched
                 };
+                let was_failed = this.username_lookup_failed;
+                let name_changed = this.username != final_name;
                 this.username_lookup_failed = false;
-                if this.username != final_name {
+                if name_changed {
                     this.username = final_name.clone();
                     let _ = this.update_config(|cfg| {
                         cfg.cached_username = Some(final_name.clone());
                     });
+                    this.hydrate_in_memory_caches(cx);
                 }
-                let sync_clone = sync.clone();
-                let acc_clone = final_name;
-                this.runtime.spawn(async move {
-                    let _ = sync_clone.set_account(Some(&acc_clone)).await;
-                });
-                cx.notify();
+                if account_now.as_deref() != Some(final_name.as_str()) {
+                    let sync_clone = sync.clone();
+                    let acc_clone = final_name;
+                    this.runtime.spawn(async move {
+                        let _ = sync_clone.set_account(Some(&acc_clone)).await;
+                    });
+                }
+                if name_changed || was_failed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1545,6 +1659,7 @@ impl AppState {
     ) -> CoreResult<Option<CollectionTask>> {
         let task = self.task_worker.enqueue_set_collection_type(payload)?;
         self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.rebuild_collection_status_map();
         self.kick_collection_worker(cx);
         cx.notify();
         Ok(task)
@@ -1557,6 +1672,7 @@ impl AppState {
     ) -> CoreResult<Option<CollectionTask>> {
         let task = self.task_worker.enqueue_set_progress(payload)?;
         self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.rebuild_collection_status_map();
         self.kick_collection_worker(cx);
         cx.notify();
         Ok(task)
@@ -1569,6 +1685,7 @@ impl AppState {
     ) -> CoreResult<Option<CollectionTask>> {
         let task = self.task_worker.enqueue_complete_progress(payload)?;
         self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.rebuild_collection_status_map();
         self.kick_collection_worker(cx);
         cx.notify();
         Ok(task)
@@ -1577,6 +1694,7 @@ impl AppState {
     pub fn retry_collection_task(&mut self, id: &str, cx: &mut Context<Self>) -> CoreResult<()> {
         self.task_worker.retry_task(id)?;
         self.queue_snapshot = self.task_worker.get_queue().unwrap_or_default();
+        self.rebuild_collection_status_map();
         self.kick_collection_worker(cx);
         cx.notify();
         Ok(())
@@ -1588,6 +1706,7 @@ impl AppState {
         if self.queue_snapshot.is_empty() {
             self.sync_queue_expanded = false;
         }
+        self.rebuild_collection_status_map();
         cx.notify();
         Ok(())
     }
@@ -1608,6 +1727,7 @@ impl AppState {
 
             let _ = weak.update(cx, |this, cx| {
                 this.queue_snapshot = this.task_worker.get_queue().unwrap_or_default();
+                this.rebuild_collection_status_map();
                 cx.notify();
                 if let Some(run_at) = next_run_at {
                     let delay_ms = (run_at - current_time_ms()).max(1000) as u64;
@@ -1622,6 +1742,7 @@ impl AppState {
                             .await;
                         let _ = weak2.update(cx2, |this2, cx2| {
                             this2.queue_snapshot = this2.task_worker.get_queue().unwrap_or_default();
+                            this2.rebuild_collection_status_map();
                             cx2.notify();
                         });
                     })
@@ -1643,6 +1764,17 @@ impl AppState {
             .route_params
             .collection_type
             .unwrap_or(CollectionType::Doing);
+        let cache_key = get_collections_cache_key(col_type, &self.username);
+        if self
+            .stale_refresh
+            .has_cache_refresh_in_flight(&[cache_key.as_str()])
+            || self
+                .last_collections_landed_at
+                .get(&col_type.as_u8())
+                .is_some_and(|&ts| ts >= requested_at)
+        {
+            return;
+        }
         let scope = format!("{}:{}", self.username, col_type.as_u8());
         if !self
             .auto_refresh_gate
@@ -1861,10 +1993,16 @@ impl AppState {
             let _ = result;
             let _ = weak.update(cx, |this, cx| {
                 this.fetching_count = this.fetching_count.saturating_sub(1);
+                let landed_at = current_time_ms();
                 if let Some(page) = next_page {
+                    this.absorb_collection_page(&page.data);
+                    this.last_collections_landed_at
+                        .insert(collection_type.as_u8(), landed_at);
                     this.collections_memory.insert(collection_type.as_u8(), page);
+                    this.rebuild_collection_status_map();
                 }
                 if let Some(cal) = next_cal {
+                    this.absorb_calendar_items(&cal);
                     this.calendar_memory = Some(cal);
                 }
                 cx.notify();
@@ -1883,7 +2021,16 @@ impl AppState {
         page: PagedResponse<UserCollection>,
         cx: &mut Context<Self>,
     ) {
+        let now = current_time_ms();
+        self.absorb_collection_page(&page.data);
+        self.last_collections_landed_at
+            .insert(collection_type.as_u8(), now);
+        if !self.username.is_empty() {
+            let scope = format!("{}:{}", self.username, collection_type.as_u8());
+            self.auto_refresh_gate.mark_started(&scope, now);
+        }
         self.collections_memory.insert(collection_type.as_u8(), page);
+        self.rebuild_collection_status_map();
         cx.notify();
     }
 
@@ -1892,6 +2039,7 @@ impl AppState {
     }
 
     pub fn set_calendar_memory(&mut self, cal: Vec<CalendarItem>, cx: &mut Context<Self>) {
+        self.absorb_calendar_items(&cal);
         self.calendar_memory = Some(cal);
         cx.notify();
     }
@@ -2081,10 +2229,14 @@ impl AppState {
         cx.notify();
     }
 
-    // ---------- 封面缓存 & 底层句柄访问 ----------
+    // ---------- 封面缓存 & 内存索引 & 底层句柄访问 ----------
 
     pub fn cover_cache(&self) -> &Arc<CoverImageCache> {
         &self.cover_cache
+    }
+
+    pub fn cover_bus(&self) -> &Entity<CoverUpdateBus> {
+        &self.cover_bus
     }
 
     pub fn ensure_cover_loaded(&self, remote_url: &str, cx: &mut Context<Self>) {
@@ -2093,12 +2245,240 @@ impl AppState {
         }
         let cache = self.cover_cache.clone();
         let url = remote_url.to_string();
+        let url_for_bus = url.clone();
         let runtime = self.runtime.clone();
-        cx.spawn(async move |weak, cx| {
+        let bus = self.cover_bus.clone();
+        cx.spawn(async move |_, cx| {
             let _ = runtime
                 .spawn(async move { cache.load_or_fetch(&url).await })
                 .await;
-            let _ = weak.update(cx, |_, cx| cx.notify());
+            let _ = bus.update(cx, |bus, cx| {
+                bus.enqueue_url(url_for_bus, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 同步读取内存化 `subject_id -> cover_url` 缓存（`None` 表示尚未异步回查 SQLite）。
+    pub fn cached_subject_cover_url(&self, subject_id: u64) -> Option<Option<&str>> {
+        self.subject_cover_urls
+            .get(&subject_id)
+            .map(|opt| opt.as_deref())
+    }
+
+    /// 异步回查 SQLite `subjects` 封面并预解码，完成后仅通过 `CoverUpdateBus` 通知等待中的 `CachedImageView`。
+    pub fn ensure_subject_cover_resolved(&mut self, subject_id: u64, cx: &mut Context<Self>) {
+        if self.subject_cover_urls.contains_key(&subject_id)
+            || !self.subject_cover_in_flight.insert(subject_id)
+        {
+            return;
+        }
+        let db = self.db.clone();
+        let cache = self.cover_cache.clone();
+        let runtime = self.runtime.clone();
+        let bus = self.cover_bus.clone();
+        cx.spawn(async move |weak, cx| {
+            let resolved = runtime
+                .spawn(async move {
+                    let url = db
+                        .read_cached_subject(subject_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|subject| {
+                            get_preferred_subject_cover_url(&subject.images).map(str::to_string)
+                        });
+                    if let Some(ref u) = url {
+                        let _ = cache.load_or_fetch(u).await;
+                    }
+                    url
+                })
+                .await
+                .ok()
+                .flatten();
+
+            let _ = weak.update(cx, |this, _| {
+                this.subject_cover_in_flight.remove(&subject_id);
+                if this.subject_cover_urls.len() > 4096 {
+                    this.subject_cover_urls.clear();
+                }
+                this.subject_cover_urls.insert(subject_id, resolved.clone());
+            });
+            let _ = bus.update(cx, |bus, cx| {
+                bus.enqueue_subject(subject_id, resolved, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 当前账号全部条目的内存收藏状态映射（含离线队列乐观覆盖，供页面零 SQLite 读取）。
+    pub fn collection_status_map(&self) -> &HashMap<u64, CollectionType> {
+        &self.collection_status_map
+    }
+
+    /// 快捷查询单个条目的当前收藏状态（含离线队列乐观覆盖）。
+    pub fn collection_status(&self, subject_id: u64) -> Option<CollectionType> {
+        self.collection_status_map.get(&subject_id).copied()
+    }
+
+    /// 读取内存中缓存的剧集排期最后检查时间戳（毫秒）。
+    pub fn episode_checked_at(&self, subject_id: u64) -> Option<u64> {
+        self.episode_checked_at.get(&subject_id).copied()
+    }
+
+    /// 更新内存中缓存的剧集排期检查时间戳（毫秒）。
+    pub fn set_episode_checked_at(&mut self, subject_id: u64, checked_at_ms: u64) {
+        self.episode_checked_at.insert(subject_id, checked_at_ms);
+    }
+
+    /// 基于内存 `episode_checked_at` 判断是否需要刷新剧集排期（零 UI 线程 SQLite 查询）。
+    pub fn should_refresh_episode_schedule(
+        &self,
+        subject_id: u64,
+        now_ms: i64,
+        round_start: i64,
+    ) -> bool {
+        let Some(&checked_at_u64) = self.episode_checked_at.get(&subject_id) else {
+            return true;
+        };
+        let checked_at = checked_at_u64 as i64;
+        if round_start > 0 {
+            checked_at < round_start
+        } else {
+            now_ms - checked_at > EPISODES_CACHE_MAX_AGE
+        }
+    }
+
+    fn seed_subject_cover_url(&mut self, subject_id: u64, url: Option<String>) {
+        if let Some(u) = url {
+            if self.subject_cover_urls.len() > 4096 {
+                self.subject_cover_urls.clear();
+            }
+            self.subject_cover_urls.insert(subject_id, Some(u));
+        }
+    }
+
+    fn absorb_collection_page(&mut self, items: &[UserCollection]) {
+        for col in items {
+            self.collection_status_base
+                .insert(col.subject_id, col.collection_type);
+            self.seed_subject_cover_url(
+                col.subject_id,
+                get_preferred_subject_cover_url(&col.subject.images).map(str::to_string),
+            );
+        }
+    }
+
+    fn absorb_calendar_items(&mut self, cal: &[CalendarItem]) {
+        for day in cal {
+            for item in &day.items {
+                self.seed_subject_cover_url(
+                    item.id,
+                    get_preferred_subject_cover_url(&item.images).map(str::to_string),
+                );
+            }
+        }
+    }
+
+    fn rebuild_collection_status_map(&mut self) -> bool {
+        let mut next = self.collection_status_base.clone();
+        for page in self.collections_memory.values() {
+            for col in &page.data {
+                next.insert(col.subject_id, col.collection_type);
+            }
+        }
+        if let Ok(synced) = self.synced_collections_cache.lock() {
+            for col in synced.values() {
+                next.insert(col.subject_id, col.collection_type);
+            }
+        }
+        let mut queue_ids: Vec<u64> = Vec::with_capacity(self.queue_snapshot.len());
+        for task in &self.queue_snapshot {
+            queue_ids.push(bangumini_core::queue::task_subject_id(task));
+        }
+        for sid in queue_ids {
+            if let Some(patch) =
+                get_optimistic_collection_patch_for_subject(sid, &self.queue_snapshot)
+                && let Some(ctype) = patch.collection_type
+            {
+                next.insert(sid, ctype);
+            }
+        }
+        if next == self.collection_status_map {
+            false
+        } else {
+            self.collection_status_map = next;
+            true
+        }
+    }
+
+    fn apply_hydrated_caches(&mut self, cols: &[UserCollection], eps: &[(u64, u64)]) -> bool {
+        for col in cols {
+            self.collection_status_base
+                .entry(col.subject_id)
+                .or_insert(col.collection_type);
+            self.seed_subject_cover_url(
+                col.subject_id,
+                get_preferred_subject_cover_url(&col.subject.images).map(str::to_string),
+            );
+        }
+        for &(sid, checked_at) in eps {
+            self.episode_checked_at
+                .entry(sid)
+                .and_modify(|cur| {
+                    if checked_at > *cur {
+                        *cur = checked_at;
+                    }
+                })
+                .or_insert(checked_at);
+        }
+        self.rebuild_collection_status_map()
+    }
+
+    fn hydrate_in_memory_caches(&self, cx: &mut Context<Self>) {
+        if !self.authenticated || self.username.is_empty() {
+            return;
+        }
+        let uname = self.username.clone();
+        let expected_rev = self.session_revision;
+        let db = self.db.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let uname_bg = uname.clone();
+            let (cols, eps) = runtime
+                .spawn(async move {
+                    let cols = db.read_all_cached_collections(&uname_bg).unwrap_or_default();
+                    let keys: Vec<String> = cols
+                        .iter()
+                        .map(|c| get_episode_cache_key(c.subject_id))
+                        .collect();
+                    let ep_map = db
+                        .read_cached_values::<EpisodeScheduleCache>(&keys)
+                        .unwrap_or_default();
+                    let eps: Vec<(u64, u64)> = cols
+                        .iter()
+                        .filter_map(|c| {
+                            let k = get_episode_cache_key(c.subject_id);
+                            ep_map
+                                .get(&k)
+                                .map(|rec| (c.subject_id, rec.checked_at.max(0) as u64))
+                        })
+                        .collect();
+                    (cols, eps)
+                })
+                .await
+                .unwrap_or_default();
+
+            let _ = weak.update(cx, |this, cx| {
+                if !this.authenticated
+                    || this.session_revision != expected_rev
+                    || this.username != uname
+                {
+                    return;
+                }
+                if this.apply_hydrated_caches(&cols, &eps) {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

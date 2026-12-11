@@ -7,11 +7,9 @@
 //! - 可选内置徽标（排名、评分、在播/更新标签、进度标签、手动偏置天数）与自定义右侧配件 (`accessories`)；
 //! - 单击与双击回调。
 
-use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Mutex as StdMutex, OnceLock};
 
-use bangumini_core::cache::{get_preferred_subject_cover_url, is_useful_image_url};
+use bangumini_core::cache::is_useful_image_url;
 use bangumini_core::domain::airing_offset::format_airing_offset_days;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, IconName, h_flex, label::Label, v_flex};
@@ -40,37 +38,6 @@ impl SubjectRowSize {
             Self::Md => (px(48.0), px(64.0)),
         }
     }
-}
-
-/// 进程内 `subject_id -> cover_url` 缓存，避免列表重渲染时重复查询 SQLite。
-fn resolved_subject_cover_cache() -> &'static StdMutex<HashMap<u64, Option<String>>> {
-    static CACHE: OnceLock<StdMutex<HashMap<u64, Option<String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn resolve_subject_cover_from_db(subject_id: u64, state: &AppState) -> Option<String> {
-    if let Ok(guard) = resolved_subject_cover_cache().lock()
-        && let Some(cached) = guard.get(&subject_id)
-    {
-        return cached.clone();
-    }
-
-    let resolved = state
-        .db()
-        .read_cached_subject(subject_id)
-        .ok()
-        .flatten()
-        .and_then(|subject| {
-            get_preferred_subject_cover_url(&subject.images).map(str::to_string)
-        });
-
-    if let Ok(mut guard) = resolved_subject_cover_cache().lock() {
-        if guard.len() > 2048 {
-            guard.clear();
-        }
-        guard.insert(subject_id, resolved.clone());
-    }
-    resolved
 }
 
 /// 胶囊标签（对应 React `Tag`：`bg-accent-soft text-accent`）。
@@ -372,22 +339,35 @@ impl SubjectRow {
         row.into_any_element()
     }
 
-    /// 结合 `AppState` 渲染条目行（启用 `CoverImageCache` 封面加载与 SQLite 缺省封面补全）。
+    /// 结合 `AppState` 渲染条目行（启用 `CoverImageCache` 封面加载与异步内存化封面补全，零 UI 线程 SQLite 查询）。
     pub fn render_with_cache(self, app_state: &Entity<AppState>, cx: &mut App) -> AnyElement {
         let (w, h) = self.size.cover_dimensions();
-        let resolved_url = if is_useful_image_url(self.cover_url.as_deref()) {
-            self.cover_url.clone()
-        } else if let Some(sid) = self.subject_id {
-            resolve_subject_cover_from_db(sid, app_state.read(cx))
-        } else {
-            None
-        };
-
-        let cover = match resolved_url {
-            Some(url) => CachedImage::new(url, w, h)
+        let cover = if is_useful_image_url(self.cover_url.as_deref()) {
+            CachedImage::new(self.cover_url.clone().unwrap_or_default(), w, h)
                 .rounded(px(6.0))
-                .render_with_cache(app_state, cx),
-            None => CachedImage::placeholder(w, h, px(6.0)),
+                .render_with_cache(app_state, cx)
+        } else if let Some(sid) = self.subject_id {
+            match app_state
+                .read(cx)
+                .cached_subject_cover_url(sid)
+                .map(|opt| opt.map(str::to_string))
+            {
+                Some(Some(url)) => CachedImage::new(url, w, h)
+                    .rounded(px(6.0))
+                    .render_with_cache(app_state, cx),
+                Some(None) => CachedImage::placeholder(w, h, px(6.0)),
+                None => {
+                    let weak = app_state.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |s, cx| {
+                            s.ensure_subject_cover_resolved(sid, cx);
+                        });
+                    });
+                    CachedImage::render_subject_pending_view(sid, w, h, px(6.0), app_state, cx)
+                }
+            }
+        } else {
+            CachedImage::placeholder(w, h, px(6.0))
         };
         self.build_row(cover)
     }

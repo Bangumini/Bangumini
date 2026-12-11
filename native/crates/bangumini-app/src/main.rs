@@ -142,8 +142,9 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(bounds),
                 titlebar: None,
-                focus: show_on_launch,
-                show: show_on_launch,
+                // 先以隐藏态创建窗口并完成工具窗口样式与首帧绘制，避免黑底/DWM Acrylic 闪现
+                focus: false,
+                show: false,
                 kind: WindowKind::Normal,
                 is_movable: true,
                 is_resizable: false,
@@ -177,11 +178,6 @@ fn main() {
                                 bridge_deferred.try_send(AppSignalBridge::WindowVisibilityChanged(false));
                         }
                     });
-
-                    if show_on_launch {
-                        let _ = show_window(hwnd, &vis_for_open);
-                        window.activate_window();
-                    }
                 }
 
                 let view = cx.new(|cx| {
@@ -246,6 +242,17 @@ fn main() {
                     });
                     return;
                 };
+
+                if show_on_launch {
+                    #[cfg(windows)]
+                    {
+                        let raw = hwnd_cell.load(Ordering::SeqCst);
+                        if raw != 0 {
+                            let _ = show_window(hwnd_from_isize(raw), &visibility_state);
+                        }
+                    }
+                    let _ = bridge_tx.try_send(AppSignalBridge::WindowVisibilityChanged(true));
+                }
 
                 if smoke_exit {
                     cx.background_executor()
