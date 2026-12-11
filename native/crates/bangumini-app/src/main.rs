@@ -29,10 +29,65 @@ use gpui_kit::{
 
 struct ShellGlobals {
     tray: Option<TrayController>,
-    hotkey: HotkeyManager,
+    hotkey: Option<HotkeyManager>,
 }
 
 impl Global for ShellGlobals {}
+
+#[cfg(windows)]
+fn show_error_message_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_TOPMOST, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_message_box(title: &str, text: &str) {
+    eprintln!("[{title}] {text}");
+}
+
+fn install_panic_hook(smoke_exit: bool) {
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+
+        bangumini_core::startup_log::append_startup_log(
+            "PANIC",
+            &format!("at {location}: {payload}"),
+        );
+
+        if !smoke_exit {
+            let log_path_display = bangumini_core::startup_log::startup_log_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    "%LOCALAPPDATA%\\com.bangumini.app\\logs\\startup.log".to_string()
+                });
+            let body = format!(
+                "Bangumini 启动或运行过程中发生异常。\n\n位置：{location}\n详情：{payload}\n\n详情已写入：\n{log_path_display}"
+            );
+            show_error_message_box("Bangumini 启动失败", &body);
+        }
+    }));
+}
 
 fn shutdown_tray(cx: &mut gpui_kit::App) {
     if cx.has_global::<ShellGlobals>()
@@ -102,6 +157,7 @@ fn smoke_window_metrics(hwnd_raw: isize) -> (bool, bool, i32, i32, bool) {
 
 fn main() {
     let smoke_exit = std::env::args().any(|a| a == "--smoke-exit");
+    install_panic_hook(smoke_exit);
     let launched_autostart = autostart::is_launched_with_autostart();
 
     if !smoke_exit {
@@ -122,11 +178,30 @@ fn main() {
             let (recorder_tx, recorder_rx) = async_channel::unbounded();
 
             let tray = TrayController::new(tray_tx).ok();
-            let hotkey = HotkeyManager::with_sender(hotkey_tx)
-                .expect("failed to initialize global hotkey manager");
-            if !smoke_exit {
-                let _ = hotkey.register(DEFAULT_SHORTCUT);
-            }
+            let hotkey = match HotkeyManager::with_sender(hotkey_tx) {
+                Ok(manager) => {
+                    if !smoke_exit
+                        && let Err(err) = manager.register(DEFAULT_SHORTCUT)
+                    {
+                        bangumini_core::startup_log::append_startup_log(
+                            "WARN",
+                            &format!(
+                                "failed to register default global shortcut {DEFAULT_SHORTCUT}: {err}"
+                            ),
+                        );
+                    }
+                    Some(manager)
+                }
+                Err(err) => {
+                    bangumini_core::startup_log::append_startup_log(
+                        "WARN",
+                        &format!(
+                            "failed to initialize global hotkey manager: {err}; continuing without global hotkey"
+                        ),
+                    );
+                    None
+                }
+            };
 
             cx.set_global(ShellGlobals { tray, hotkey });
 
@@ -305,9 +380,11 @@ fn main() {
                                     if cx.has_global::<ShellGlobals>() {
                                         let globals = cx.global_mut::<ShellGlobals>();
                                         let next = !is_shortcut_enabled();
-                                        if globals.hotkey.set_enabled(next).is_ok()
-                                            && let Some(tray) = globals.tray.as_ref()
-                                        {
+                                        let toggled = globals
+                                            .hotkey
+                                            .as_ref()
+                                            .is_some_and(|hotkey| hotkey.set_enabled(next).is_ok());
+                                        if toggled && let Some(tray) = globals.tray.as_ref() {
                                             tray.set_shortcut_checked(next);
                                         }
                                     }
@@ -363,10 +440,10 @@ fn main() {
                 cx.spawn(async move |cx| {
                     while let Ok(ev) = recorder_rx.recv().await {
                         let _ = cx.update(|cx| {
-                            if cx.has_global::<ShellGlobals>() {
-                                cx.global_mut::<ShellGlobals>()
-                                    .hotkey
-                                    .restore_after_recording();
+                            if cx.has_global::<ShellGlobals>()
+                                && let Some(hotkey) = cx.global_mut::<ShellGlobals>().hotkey.as_ref()
+                            {
+                                hotkey.restore_after_recording();
                             }
                         });
                         let _ = rec_bridge.try_send(AppSignalBridge::HotkeyRecorded(ev));
@@ -415,8 +492,11 @@ fn main() {
                         }
                         ShellAction::RegisterGlobalShortcut(acc) => {
                             let _ = cx.update(|cx| {
-                                if cx.has_global::<ShellGlobals>() {
-                                    let _ = cx.global_mut::<ShellGlobals>().hotkey.register(&acc);
+                                if cx.has_global::<ShellGlobals>()
+                                    && let Some(hotkey) =
+                                        cx.global_mut::<ShellGlobals>().hotkey.as_ref()
+                                {
+                                    let _ = hotkey.register(&acc);
                                 }
                             });
                         }
@@ -426,10 +506,11 @@ fn main() {
                         ShellAction::StartHotkeyRecording => {
                             let tx_rec = recorder_tx.clone();
                             let _ = cx.update(|cx| {
-                                if cx.has_global::<ShellGlobals>() {
-                                    cx.global_mut::<ShellGlobals>()
-                                        .hotkey
-                                        .unregister_for_recording();
+                                if cx.has_global::<ShellGlobals>()
+                                    && let Some(hotkey) =
+                                        cx.global_mut::<ShellGlobals>().hotkey.as_ref()
+                                {
+                                    hotkey.unregister_for_recording();
                                 }
                             });
                             let _ = hotkey_recorder::start_with_sender(tx_rec);
@@ -437,10 +518,11 @@ fn main() {
                         ShellAction::StopHotkeyRecording => {
                             hotkey_recorder::stop();
                             let _ = cx.update(|cx| {
-                                if cx.has_global::<ShellGlobals>() {
-                                    cx.global_mut::<ShellGlobals>()
-                                        .hotkey
-                                        .restore_after_recording();
+                                if cx.has_global::<ShellGlobals>()
+                                    && let Some(hotkey) =
+                                        cx.global_mut::<ShellGlobals>().hotkey.as_ref()
+                                {
+                                    hotkey.restore_after_recording();
                                 }
                             });
                         }

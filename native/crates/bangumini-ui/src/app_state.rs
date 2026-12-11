@@ -51,9 +51,10 @@ use bangumini_core::queue::{
     CollectionTaskWorker, DefaultCollectionTaskExecutor, get_optimistic_collection_patch_for_subject,
     merge_pending_collection_tasks,
 };
+use bangumini_core::startup_log::append_startup_log;
 use bangumini_core::traits::{
     AppNotifier, AuthCredentials, AuthDiagnosticsSink, BoxFuture, CoreError, CoreResult,
-    CredentialStore, DiagnosticSource, SecretStorage, ToastRequest,
+    CredentialStore, DiagnosticSource, SecretStorage, ToastRequest, ToastVariant,
 };
 use bangumini_core::updater::{
     AvailableUpdate, UpdateClient, filter_update_for_auto_check, record_check_success,
@@ -381,27 +382,169 @@ pub struct AppState {
     update_dismissed: bool,
     update_checking: bool,
     last_migration_error: Option<String>,
+    startup_warning: Option<String>,
     last_recorded_hotkey: Option<HotkeyRecordEvent>,
     shortcut_enabled_runtime: bool,
 }
 
+/// 启动预备资源（所有可能失败的 OS/IO 资源均在进入视图装配前完成降级与校验）。
+pub struct StartupResources {
+    runtime: Arc<tokio::runtime::Runtime>,
+    paths: AppPaths,
+    db: SqliteCache,
+    startup_warning: Option<String>,
+}
+
+fn build_tokio_runtime_with(log_fn: &mut impl FnMut(&str, &str)) -> CoreResult<Arc<tokio::runtime::Runtime>> {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("bangumini-tokio")
+        .build()
+    {
+        Ok(rt) => Ok(Arc::new(rt)),
+        Err(err) => {
+            log_fn(
+                "WARN",
+                &format!(
+                    "failed to initialize multi-thread Tokio runtime: {err}; falling back to current-thread runtime"
+                ),
+            );
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name("bangumini-tokio")
+                .build()
+            {
+                Ok(rt) => Ok(Arc::new(rt)),
+                Err(fallback_err) => {
+                    log_fn(
+                        "ERROR",
+                        &format!(
+                            "failed to initialize fallback current-thread Tokio runtime: {fallback_err}"
+                        ),
+                    );
+                    Err(CoreError::Other(format!(
+                        "failed to initialize Tokio runtime: {err}; fallback failed: {fallback_err}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn prepare_startup_resources_with(
+    resolve_paths: impl FnOnce() -> CoreResult<AppPaths>,
+    open_db: impl FnOnce(&std::path::Path) -> CoreResult<SqliteCache>,
+    mut log_fn: impl FnMut(&str, &str),
+) -> CoreResult<StartupResources> {
+    let runtime = build_tokio_runtime_with(&mut log_fn)?;
+    let mut warnings: Vec<String> = Vec::new();
+
+    let paths = match resolve_paths() {
+        Ok(paths) => paths,
+        Err(err) => {
+            let fallback_root = std::env::temp_dir().join("bangumini-fallback");
+            let fallback = AppPaths::from_roots(
+                fallback_root.join("roaming"),
+                fallback_root.join("local"),
+            );
+            log_fn(
+                "WARN",
+                &format!(
+                    "AppPaths::resolve failed: {err}; falling back to temporary paths under {}",
+                    fallback_root.display()
+                ),
+            );
+            warnings.push("无法解析系统应用数据目录，已临时改用系统临时目录".to_string());
+            fallback
+        }
+    };
+
+    if let Err(err) = paths.ensure_runtime_dirs() {
+        log_fn(
+            "WARN",
+            &format!(
+                "ensure_runtime_dirs failed (app_data={}, local_data={}): {err}",
+                paths.app_data_dir.display(),
+                paths.local_data_dir.display()
+            ),
+        );
+        warnings.push("应用数据目录创建失败，部分本地缓存可能无法持久保存".to_string());
+    }
+
+    let db = match open_db(&paths.db_path) {
+        Ok(db) => db,
+        Err(err) => {
+            log_fn(
+                "ERROR",
+                &format!(
+                    "SqliteCache::open failed for {}: {err}; falling back to in-memory cache",
+                    paths.db_path.display()
+                ),
+            );
+            let mem_db = SqliteCache::open_in_memory().map_err(|mem_err| {
+                log_fn(
+                    "ERROR",
+                    &format!("SqliteCache::open_in_memory fallback also failed: {mem_err}"),
+                );
+                mem_err
+            })?;
+            warnings.push("本地缓存数据库打开失败，已临时使用内存模式（详情见 startup.log）".to_string());
+            mem_db
+        }
+    };
+
+    let startup_warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("；"))
+    };
+
+    Ok(StartupResources {
+        runtime,
+        paths,
+        db,
+        startup_warning,
+    })
+}
+
 impl AppState {
+    /// 预先装配运行时、应用路径与 SQLite 缓存（所有失败路径均记录到 `startup.log` 并尽量降级，绝不 panic）。
+    pub fn prepare_startup_resources() -> CoreResult<StartupResources> {
+        prepare_startup_resources_with(
+            AppPaths::resolve,
+            |path| SqliteCache::open(path),
+            append_startup_log,
+        )
+    }
+
     /// 构建并启动 `AppState`（由 `BanguminiRootView` 在窗口打开时调用）。
     pub fn initialize(
         visibility_state: Arc<WindowVisibilityState>,
         shell_tx: Sender<ShellAction>,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("bangumini-tokio")
-                .build()
-                .expect("failed to initialize Tokio runtime"),
-        );
+    ) -> CoreResult<Self> {
+        let resources = Self::prepare_startup_resources()?;
+        Ok(Self::initialize_with_resources(
+            resources,
+            visibility_state,
+            shell_tx,
+            cx,
+        ))
+    }
 
-        let paths = AppPaths::resolve().expect("failed to resolve Bangumini Windows paths");
-        let _ = paths.ensure_runtime_dirs();
+    /// 基于预备好的 `StartupResources` 装配 `AppState`（无 I/O 与系统资源 panic 点）。
+    pub fn initialize_with_resources(
+        resources: StartupResources,
+        visibility_state: Arc<WindowVisibilityState>,
+        shell_tx: Sender<ShellAction>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let StartupResources {
+            runtime,
+            paths,
+            db,
+            startup_warning,
+        } = resources;
         let distribution_kind = detect_distribution_kind();
 
         let initial_config =
@@ -421,7 +564,6 @@ impl AppState {
         );
         let oauth_server = Arc::new(OAuthServer::new(proxy_holder.clone(), diagnostics.clone()));
 
-        let db = SqliteCache::open(&paths.db_path).expect("failed to open bangumini.db");
         let bangumi_client = Arc::new(BangumiClient::new(
             proxy_holder.clone(),
             Arc::new(auth_manager.clone()),
@@ -590,6 +732,7 @@ impl AppState {
             update_dismissed: false,
             update_checking: false,
             last_migration_error: None,
+            startup_warning,
             last_recorded_hotkey: None,
             shortcut_enabled_runtime: true,
         };
@@ -902,6 +1045,14 @@ impl AppState {
                     this.auto_refresh_gate.mark_started(&scope, now);
                 }
                 this.maybe_auto_check_update(cx);
+                if let Some(warning) = this.startup_warning.clone() {
+                    this.notifier.show_toast(ToastRequest {
+                        message: warning,
+                        variant: ToastVariant::Error,
+                        width: Some(440.0),
+                        duration_ms: Some(4500),
+                    });
+                }
                 cx.notify();
             });
         })
@@ -2542,6 +2693,10 @@ impl AppState {
         &self.paths
     }
 
+    pub fn startup_warning(&self) -> Option<&str> {
+        self.startup_warning.as_deref()
+    }
+
     pub fn search_subjects_quick_title(&self) -> SharedString {
         SharedString::from("Bangumini")
     }
@@ -2552,3 +2707,91 @@ impl AppState {
 fn _assert_search_params_in_scope(_: SearchSubjectsParams) {}
 
 static _BOOT_UNUSED_GUARD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "bangumini-appstate-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepare_startup_resources_falls_back_to_in_memory_db_without_panicking() {
+        let dir = TempDir::new("db-fallback");
+        let paths = AppPaths::from_roots(dir.0.join("roaming"), dir.0.join("local"));
+        let expected_db_path = paths.db_path.clone();
+        let mut logs = Vec::new();
+
+        let resources = prepare_startup_resources_with(
+            || Ok(paths.clone()),
+            |_| Err(CoreError::Storage("SQLITE_CANTOPEN".to_string())),
+            |level, msg| logs.push(format!("{level}: {msg}")),
+        )
+        .expect("should fall back to in-memory sqlite instead of failing");
+
+        assert!(resources.startup_warning.is_some());
+        assert!(
+            logs.iter()
+                .any(|entry| entry.contains(&expected_db_path.display().to_string())
+                    && entry.contains("SQLITE_CANTOPEN"))
+        );
+        resources
+            .db
+            .write_cached_value("probe", &123_i32)
+            .expect("in-memory fallback db should be usable");
+    }
+
+    #[test]
+    fn prepare_startup_resources_handles_path_resolution_and_dir_errors_gracefully() {
+        let mut logs = Vec::new();
+        let resources = prepare_startup_resources_with(
+            || Err(CoreError::Storage("missing APPDATA".to_string())),
+            |p| SqliteCache::open(p),
+            |level, msg| logs.push(format!("{level}: {msg}")),
+        )
+        .expect("path resolution failure should fall back to temp dirs");
+
+        assert!(resources.startup_warning.is_some());
+        assert!(logs.iter().any(|entry| entry.contains("AppPaths::resolve failed")));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("bangumini-fallback"));
+    }
+
+    #[test]
+    fn prepare_startup_resources_handles_ensure_runtime_dirs_failure_without_panicking() {
+        let dir = TempDir::new("dir-create-fail");
+        let blocking_file = dir.0.join("not-a-dir");
+        std::fs::write(&blocking_file, b"file").expect("write blocking file");
+        let paths = AppPaths::from_roots(&blocking_file, dir.0.join("local"));
+        let mut logs = Vec::new();
+
+        let resources = prepare_startup_resources_with(
+            || Ok(paths.clone()),
+            |p| SqliteCache::open(p),
+            |level, msg| logs.push(format!("{level}: {msg}")),
+        )
+        .expect("ensure_runtime_dirs and db open failures should degrade to in-memory db");
+
+        assert!(resources.startup_warning.is_some());
+        assert!(logs.iter().any(|entry| entry.contains("ensure_runtime_dirs failed")));
+        assert!(logs.iter().any(|entry| entry.contains("SqliteCache::open failed")));
+    }
+}

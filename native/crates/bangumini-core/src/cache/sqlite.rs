@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -18,6 +18,7 @@ use crate::models::{
     BangumiImage, Episode, PagedResponse, RelatedCharacter, RelatedPerson, Subject,
     SubjectRelation, SubjectSmall, UserCollection,
 };
+use crate::startup_log::append_startup_log;
 use crate::traits::{CoreError, CoreResult};
 
 /// 全局缓存 TTL：100 天（`8_640_000_000` 毫秒）。
@@ -379,6 +380,91 @@ fn find_subject_in_payload(subject_id: u64, payload: &Value) -> Option<Subject> 
     }
 }
 
+const WAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+const WAL_MAX_RETRIES: usize = 3;
+
+fn is_retryable_wal_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn configure_disk_connection_with<FWAL, FSleep, FWarn>(
+    conn: &Connection,
+    path: &Path,
+    mut try_set_wal: FWAL,
+    mut sleep_fn: FSleep,
+    mut log_warning: FWarn,
+) -> CoreResult<bool>
+where
+    FWAL: FnMut(&Connection) -> Result<String, rusqlite::Error>,
+    FSleep: FnMut(Duration),
+    FWarn: FnMut(&str),
+{
+    // 必须最先设置 busy_timeout，避免后续 PRAGMA 查询/切换在并发锁下立即失败
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(map_sqlite_err)?;
+
+    let current_mode = match conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
+        Ok(mode) => mode,
+        Err(err) => {
+            log_warning(&format!(
+                "failed to query PRAGMA journal_mode for {}: {err}; continuing without WAL switch",
+                path.display()
+            ));
+            return Ok(false);
+        }
+    };
+
+    let mut wal_enabled = current_mode.eq_ignore_ascii_case("wal");
+    if !wal_enabled {
+        for attempt in 0..=WAL_MAX_RETRIES {
+            match try_set_wal(conn) {
+                Ok(mode) => {
+                    if mode.eq_ignore_ascii_case("wal") {
+                        wal_enabled = true;
+                    } else {
+                        log_warning(&format!(
+                            "PRAGMA journal_mode = WAL returned '{mode}' for {}; continuing with current journal mode",
+                            path.display()
+                        ));
+                    }
+                    break;
+                }
+                Err(err) if is_retryable_wal_error(&err) && attempt < WAL_MAX_RETRIES => {
+                    sleep_fn(WAL_RETRY_DELAY);
+                }
+                Err(err) => {
+                    log_warning(&format!(
+                        "PRAGMA journal_mode = WAL failed for {} after {} attempt(s) (continuing in '{current_mode}' mode): {err}",
+                        path.display(),
+                        attempt + 1
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    if wal_enabled
+        && let Err(err) = conn.pragma_update(None, "synchronous", "NORMAL")
+    {
+        log_warning(&format!(
+            "PRAGMA synchronous = NORMAL failed for {}: {err}",
+            path.display()
+        ));
+    }
+
+    Ok(wal_enabled)
+}
+
 /// 线程安全的 SQLite 缓存存储句柄。
 #[derive(Clone)]
 pub struct SqliteCache {
@@ -386,7 +472,7 @@ pub struct SqliteCache {
 }
 
 impl SqliteCache {
-    /// 打开或创建磁盘数据库（开启 `WAL` 与 `busy_timeout=5000` 并校验 Schema）。
+    /// 打开或创建磁盘数据库（优先设置 `busy_timeout=5000`，按需切至 `WAL` 并在暂态失败时重试/降级，最后校验 Schema）。
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -395,10 +481,13 @@ impl SqliteCache {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(map_sqlite_err)?;
+        configure_disk_connection_with(
+            &conn,
+            path,
+            |c| c.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0)),
+            std::thread::sleep,
+            |msg| append_startup_log("WARN", msg),
+        )?;
         initialize_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1613,5 +1702,182 @@ mod tests {
 
         let empty = BangumiImage::default();
         assert_eq!(get_large_subject_cover_url(&empty), None);
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "bangumini-sqlite-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn open_sets_busy_timeout_and_creates_missing_parent_dirs() {
+        let dir = TempDir::new("open-parent");
+        let db_path = dir.0.join("nested").join("dir").join("bangumini.db");
+
+        let cache = SqliteCache::open(&db_path).expect("SqliteCache::open should succeed");
+        let (busy_timeout, journal_mode, synchronous) = cache
+            .with_connection(|conn| {
+                let busy: i64 = conn
+                    .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                    .map_err(map_sqlite_err)?;
+                let mode: String = conn
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                    .map_err(map_sqlite_err)?;
+                let sync: i64 = conn
+                    .pragma_query_value(None, "synchronous", |r| r.get(0))
+                    .map_err(map_sqlite_err)?;
+                Ok((busy, mode, sync))
+            })
+            .expect("query pragmas");
+
+        assert_eq!(busy_timeout, 5000);
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        // WAL 模式下 synchronous = NORMAL (1)
+        assert_eq!(synchronous, 1);
+    }
+
+    #[test]
+    fn configure_skips_wal_write_when_already_wal() {
+        let dir = TempDir::new("already-wal");
+        let db_path = dir.0.join("existing.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open initial");
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .expect("enable wal");
+            assert!(mode.eq_ignore_ascii_case("wal"));
+        }
+
+        let conn = Connection::open(&db_path).expect("reopen");
+        let mut wal_attempts = 0usize;
+        let mut warnings = Vec::new();
+        let wal_enabled = configure_disk_connection_with(
+            &conn,
+            &db_path,
+            |_| {
+                wal_attempts += 1;
+                Ok("wal".to_string())
+            },
+            |_| panic!("should not sleep when already WAL"),
+            |w| warnings.push(w.to_string()),
+        )
+        .expect("configure existing wal");
+
+        assert!(wal_enabled);
+        assert_eq!(wal_attempts, 0);
+        assert!(warnings.is_empty());
+
+        let busy: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .expect("busy_timeout");
+        assert_eq!(busy, 5000);
+    }
+
+    #[test]
+    fn configure_retries_transient_cannot_open_and_recovers() {
+        let dir = TempDir::new("retry-recover");
+        let db_path = dir.0.join("retry.db");
+        let conn = Connection::open(&db_path).expect("open");
+
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let mut warnings = Vec::new();
+        let wal_enabled = configure_disk_connection_with(
+            &conn,
+            &db_path,
+            |c| {
+                attempts += 1;
+                if attempts <= 2 {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error {
+                            code: rusqlite::ErrorCode::CannotOpen,
+                            extended_code: 14,
+                        },
+                        Some("unable to open database file".to_string()),
+                    ));
+                }
+                c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            },
+            |d| sleeps.push(d),
+            |w| warnings.push(w.to_string()),
+        )
+        .expect("should recover after retries");
+
+        assert!(wal_enabled);
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![Duration::from_millis(100), Duration::from_millis(100)]);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn configure_continues_in_current_journal_mode_when_wal_fails_persistently() {
+        let dir = TempDir::new("wal-fallback");
+        let db_path = dir.0.join("fallback.db");
+        let conn = Connection::open(&db_path).expect("open");
+
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let mut warnings = Vec::new();
+        let wal_enabled = configure_disk_connection_with(
+            &conn,
+            &db_path,
+            |_| {
+                attempts += 1;
+                let code = if attempts % 2 == 1 {
+                    rusqlite::ErrorCode::CannotOpen
+                } else {
+                    rusqlite::ErrorCode::DatabaseBusy
+                };
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code,
+                        extended_code: 14,
+                    },
+                    Some("unable to open database file".to_string()),
+                ))
+            },
+            |d| sleeps.push(d),
+            |w| warnings.push(w.to_string()),
+        )
+        .expect("persistent WAL failure must not abort open");
+
+        assert!(!wal_enabled);
+        assert_eq!(attempts, WAL_MAX_RETRIES + 1);
+        assert_eq!(sleeps.len(), WAL_MAX_RETRIES);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("continuing in"));
+
+        // 数据库仍能初始化 schema 并读写，保持原有日志模式（非 WAL）
+        initialize_schema(&conn).expect("schema init succeeds in rollback mode");
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .expect("query mode");
+        assert!(!mode.eq_ignore_ascii_case("wal"));
+        let cache = SqliteCache::from_existing_connection(conn).expect("wrap connection");
+        cache
+            .write_cached_value("k", &42_i32)
+            .expect("write succeeds without WAL");
+        let read = cache
+            .read_cached_value::<i32>("k")
+            .expect("read succeeds");
+        assert_eq!(read, Some(42));
     }
 }

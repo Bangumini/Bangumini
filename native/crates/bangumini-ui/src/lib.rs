@@ -60,6 +60,18 @@ fn should_reset_focus_on_route_change(prev: &Route, next: &Route) -> bool {
 
 /// 根视图：统筹全局服务状态、路由切换、全局键盘分发与浮层容器。
 pub struct BanguminiRootView {
+    inner: RootViewInner,
+}
+
+enum RootViewInner {
+    Ready(Box<ReadyRootView>),
+    StartupFailed {
+        focus_handle: FocusHandle,
+        message: String,
+    },
+}
+
+struct ReadyRootView {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     last_route: Route,
@@ -93,7 +105,25 @@ impl BanguminiRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let app_state = cx.new(|cx| AppState::initialize(visibility_state, shell_tx, cx));
+        let resources = match AppState::prepare_startup_resources() {
+            Ok(res) => res,
+            Err(err) => {
+                let message = format!("应用初始化失败：{err}");
+                bangumini_core::startup_log::append_startup_log("ERROR", &message);
+                let focus_handle = cx.focus_handle();
+                focus_handle.focus(window, cx);
+                return Self {
+                    inner: RootViewInner::StartupFailed {
+                        focus_handle,
+                        message,
+                    },
+                };
+            }
+        };
+
+        let app_state = cx.new(|cx| {
+            AppState::initialize_with_resources(resources, visibility_state, shell_tx, cx)
+        });
 
         if let Some(rx) = bridge_rx {
             let state_weak = app_state.downgrade();
@@ -117,14 +147,17 @@ impl BanguminiRootView {
         let last_route = app_state.read(cx).route().clone();
 
         cx.observe_in(&app_state, window, |this, state_ent, window, cx| {
+            let RootViewInner::Ready(ready) = &mut this.inner else {
+                return;
+            };
             let next_route = state_ent.read(cx).route().clone();
-            if should_reset_focus_on_route_change(&this.last_route, &next_route) {
+            if should_reset_focus_on_route_change(&ready.last_route, &next_route) {
                 // Settings / Login / SubjectDetail 会卸载顶部 search_input（或切换详情页内的 AiringOffsetControl），
                 // 避免保留失效焦点导致后续 Backspace/Esc 被误判为输入框内或额外触发 Window::refresh
-                this.focus_handle.focus(window, cx);
+                ready.focus_handle.focus(window, cx);
             }
-            this.last_route = next_route;
-            this.sync_shell_shortcuts(cx);
+            ready.last_route = next_route;
+            ready.sync_shell_shortcuts(cx);
             cx.notify();
         })
         .detach();
@@ -152,7 +185,7 @@ impl BanguminiRootView {
         let subject_detail_page = cx.new(|cx| SubjectDetailPage::new(app_state.clone(), cx));
         let settings_page = cx.new(|cx| SettingsPage::new(app_state.clone(), cx));
 
-        let mut root = Self {
+        let mut ready = ReadyRootView {
             app_state,
             focus_handle,
             last_route,
@@ -177,8 +210,8 @@ impl BanguminiRootView {
             layout_capture_handle,
             layout_shortcut_handle,
         };
-        let layout_for_focus = root.layout.clone();
-        let state_for_focus = root.app_state.clone();
+        let layout_for_focus = ready.layout.clone();
+        let state_for_focus = ready.app_state.clone();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
                 let s = state_for_focus.read(cx);
@@ -192,14 +225,21 @@ impl BanguminiRootView {
             }
         })
         .detach();
-        root.sync_shell_shortcuts(cx);
-        root
+        ready.sync_shell_shortcuts(cx);
+        Self {
+            inner: RootViewInner::Ready(Box::new(ready)),
+        }
     }
 
-    pub fn app_state(&self) -> &Entity<AppState> {
-        &self.app_state
+    pub fn app_state(&self) -> Option<&Entity<AppState>> {
+        match &self.inner {
+            RootViewInner::Ready(ready) => Some(&ready.app_state),
+            RootViewInner::StartupFailed { .. } => None,
+        }
     }
+}
 
+impl ReadyRootView {
     /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列/代理弹窗 `Esc`、`20` 全局导航/筛选调色板/隐藏/折叠）。
     fn sync_shell_shortcuts(&mut self, cx: &App) {
         let state_ref = self.app_state.read(cx);
@@ -483,7 +523,7 @@ impl BanguminiRootView {
         event: &KeyDownEvent,
         phase: KeyPhase,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Context<BanguminiRootView>,
     ) {
         let focused_input = window.focused_input(cx);
         let is_text_input = focused_input.is_some();
@@ -544,95 +584,129 @@ impl BanguminiRootView {
 
 impl Focusable for BanguminiRootView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        match &self.inner {
+            RootViewInner::Ready(ready) => ready.focus_handle.clone(),
+            RootViewInner::StartupFailed { focus_handle, .. } => focus_handle.clone(),
+        }
     }
 }
 
 impl Render for BanguminiRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_shell_shortcuts(cx);
-
-        let (auth_loading, authenticated, route) = {
-            let state = self.app_state.read(cx);
-            (
-                state.auth_loading(),
-                state.is_authenticated(),
-                state.route().clone(),
-            )
-        };
-
-        let content: AnyElement = if auth_loading {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Label::new("加载中…")
-                        .text_sm()
-                        .text_color(RaycastTokens::fg_tertiary()),
-                )
-                .into_any_element()
-        } else {
-            let corner_overlay = self.build_corner_stack(cx);
-            let inner: AnyElement = if !authenticated || route == Route::Login {
-                div()
-                    .relative()
+        match &mut self.inner {
+            RootViewInner::StartupFailed {
+                focus_handle,
+                message,
+            } => {
+                return div()
+                    .track_focus(focus_handle)
                     .size_full()
-                    .child(self.login_page.clone())
-                    .into_any_element()
-            } else if let Route::SubjectDetail(_) = route {
-                let mut detail_shell = div()
                     .relative()
-                    .size_full()
-                    .child(self.subject_detail_page.clone());
-                if let Some(overlay) = corner_overlay {
-                    detail_shell = detail_shell.child(overlay);
-                }
-                detail_shell.into_any_element()
-            } else {
-                let active_page: AnyElement = match route {
-                    Route::Collections => self.collections_page.clone().into_any_element(),
-                    Route::Calendar => self.calendar_page.clone().into_any_element(),
-                    Route::NextSeason => self.next_season_page.clone().into_any_element(),
-                    Route::Search => self.search_page.clone().into_any_element(),
-                    Route::Settings => self.settings_page.clone().into_any_element(),
-                    Route::Login | Route::SubjectDetail(_) => unreachable!(),
+                    .overflow_hidden()
+                    .bg(RaycastTokens::surface_acrylic())
+                    .border_1()
+                    .border_color(RaycastTokens::line())
+                    .text_color(RaycastTokens::fg())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(
+                        Label::new(message.clone())
+                            .text_sm()
+                            .text_color(RaycastTokens::fg()),
+                    );
+            }
+            RootViewInner::Ready(ready) => {
+                ready.sync_shell_shortcuts(cx);
+
+                let (auth_loading, authenticated, route) = {
+                    let state = ready.app_state.read(cx);
+                    (
+                        state.auth_loading(),
+                        state.is_authenticated(),
+                        state.route().clone(),
+                    )
                 };
-                self.layout.read(cx).render_with_content(
-                    active_page,
-                    corner_overlay,
-                    window,
-                    cx,
-                )
-            };
 
-            let wrapped = self.bootstrap.read(cx).wrap(inner, window, cx);
-            div()
-                .relative()
-                .size_full()
-                .child(wrapped)
-                .child(self.proxy_modal.clone())
-                .child(self.pin_toggle.clone())
-                .into_any_element()
-        };
+                let content: AnyElement = if auth_loading {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Label::new("加载中…")
+                                .text_sm()
+                                .text_color(RaycastTokens::fg_tertiary()),
+                        )
+                        .into_any_element()
+                } else {
+                    let corner_overlay = ready.build_corner_stack(cx);
+                    let inner: AnyElement = if !authenticated || route == Route::Login {
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(ready.login_page.clone())
+                            .into_any_element()
+                    } else if let Route::SubjectDetail(_) = route {
+                        let mut detail_shell = div()
+                            .relative()
+                            .size_full()
+                            .child(ready.subject_detail_page.clone());
+                        if let Some(overlay) = corner_overlay {
+                            detail_shell = detail_shell.child(overlay);
+                        }
+                        detail_shell.into_any_element()
+                    } else {
+                        let active_page: AnyElement = match route {
+                            Route::Collections => ready.collections_page.clone().into_any_element(),
+                            Route::Calendar => ready.calendar_page.clone().into_any_element(),
+                            Route::NextSeason => ready.next_season_page.clone().into_any_element(),
+                            Route::Search => ready.search_page.clone().into_any_element(),
+                            Route::Settings => ready.settings_page.clone().into_any_element(),
+                            Route::Login | Route::SubjectDetail(_) => unreachable!(),
+                        };
+                        ready.layout.read(cx).render_with_content(
+                            active_page,
+                            corner_overlay,
+                            window,
+                            cx,
+                        )
+                    };
 
-        div()
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .bg(RaycastTokens::surface_acrylic())
-            .border_1()
-            .border_color(RaycastTokens::line())
-            .text_color(RaycastTokens::fg())
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.dispatch_key_phase(event, KeyPhase::Capture, window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.dispatch_key_phase(event, KeyPhase::Bubble, window, cx);
-            }))
-            .child(content)
+                    let wrapped = ready.bootstrap.read(cx).wrap(inner, window, cx);
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(wrapped)
+                        .child(ready.proxy_modal.clone())
+                        .child(ready.pin_toggle.clone())
+                        .into_any_element()
+                };
+
+                div()
+                    .track_focus(&ready.focus_handle)
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .bg(RaycastTokens::surface_acrylic())
+                    .border_1()
+                    .border_color(RaycastTokens::line())
+                    .text_color(RaycastTokens::fg())
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if let RootViewInner::Ready(ready) = &this.inner {
+                            ready.dispatch_key_phase(event, KeyPhase::Capture, window, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if let RootViewInner::Ready(ready) = &this.inner {
+                            ready.dispatch_key_phase(event, KeyPhase::Bubble, window, cx);
+                        }
+                    }))
+                    .child(content)
+            }
+        }
     }
 }
 

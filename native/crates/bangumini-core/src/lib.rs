@@ -9,5 +9,6 @@ pub mod domain;
 pub mod models;
 pub mod offset_sync;
 pub mod queue;
+pub mod startup_log;
 pub mod traits;
 pub mod updater;
