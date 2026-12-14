@@ -275,7 +275,7 @@ impl ReadyRootView {
             && !state.is_proxy_modal_open()
             && !state.is_filter_palette_open()
             && !state.is_sync_queue_expanded()
-            && !bangumini_platform::hotkey_recorder::is_recording()
+            && !state.is_hotkey_recording()
             && gpui_kit::base::active_focus_trap(window, cx).is_none()
             && matches!(state.route(), Route::Collections | Route::Calendar | Route::NextSeason | Route::Search)
     }
@@ -566,7 +566,7 @@ impl ReadyRootView {
 
     fn handle_sidebar_tab(&self, window: &mut Window, cx: &mut App) {
         let state = self.app_state.read(cx);
-        if bangumini_platform::hotkey_recorder::is_recording()
+        if state.is_hotkey_recording()
             || state.is_proxy_modal_open()
             || state.is_select_focused(window, cx)
             || gpui_kit::base::active_focus_trap(window, cx).is_some()

@@ -6,7 +6,7 @@
 //! - `FULLSCREEN_SUPPRESS_ENABLED` 默认 `true`，可通过配置恢复并即时生效；
 //! - 前台窗口矩形与所在显示器 `rcMonitor` 四边误差 `<= ±1px` 时静默抑制；
 //! - 触发前以 5ms 间隔轮询 `GetAsyncKeyState` 等待修饰键释放，再向 `async_channel` 发送 `HotkeyEvent::Triggered`；
-//! - 提供录制前临时卸载（`unregister_for_recording`）与录制后恢复（`restore_after_recording`）辅助方法。
+//! - 录制期间只暂停分发，不释放旧组合键的系统注册。
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,8 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 pub const DEFAULT_SHORTCUT: &str = DEFAULT_SHORTCUT_ACCELERATOR;
 
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
 /// 全局快捷键是否启用（仅在当次运行内有效，重启恢复 `true`）。
 static SHORTCUT_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -27,10 +29,11 @@ static SHORTCUT_ENABLED: AtomicBool = AtomicBool::new(true);
 static FULLSCREEN_SUPPRESS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// 全局快捷键异步事件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Triggered,
     EnabledChanged(bool),
+    CleanupFailed(String),
 }
 
 #[derive(Clone)]
@@ -53,7 +56,7 @@ fn ensure_global_event_handler_installed() {
             if event.state != HotKeyState::Released {
                 return;
             }
-            if !SHORTCUT_ENABLED.load(Ordering::SeqCst) {
+            if RECORDING.load(Ordering::SeqCst) || !SHORTCUT_ENABLED.load(Ordering::SeqCst) {
                 return;
             }
 
@@ -75,10 +78,21 @@ fn ensure_global_event_handler_installed() {
 
             std::thread::spawn(move || {
                 wait_for_shortcut_modifiers_release(dispatch.mods);
-                let _ = dispatch.tx.send_blocking(HotkeyEvent::Triggered);
+                if !RECORDING.load(Ordering::SeqCst)
+                    && SHORTCUT_ENABLED.load(Ordering::SeqCst)
+                    && dispatcher_slot().lock().is_ok_and(|slot| {
+                        slot.as_ref().is_some_and(|current| current.hotkey_id == dispatch.hotkey_id)
+                    })
+                {
+                    let _ = dispatch.tx.send_blocking(HotkeyEvent::Triggered);
+                }
             });
         }));
     });
+}
+
+pub(crate) fn set_recording(active: bool) {
+    RECORDING.store(active, Ordering::SeqCst);
 }
 
 /// 查询当前进程内全局快捷键总开关状态。
@@ -218,7 +232,7 @@ pub fn wait_for_shortcut_modifiers_release(_modifiers: Modifiers) {}
 pub struct HotkeyManager {
     manager: GlobalHotKeyManager,
     current: StdMutex<Option<(HotKey, String)>>,
-    registered: StdMutex<Option<HotKey>>,
+    registered: StdMutex<Registrations>,
     tx: Sender<HotkeyEvent>,
 }
 
@@ -238,7 +252,7 @@ impl HotkeyManager {
         Ok(Self {
             manager,
             current: StdMutex::new(None),
-            registered: StdMutex::new(None),
+            registered: StdMutex::new(Registrations::default()),
             tx,
         })
     }
@@ -253,41 +267,47 @@ impl HotkeyManager {
         }
     }
 
-    fn unregister_current_native(&self) {
-        if let Ok(mut reg_guard) = self.registered.lock() {
-            if let Some(old) = reg_guard.take() {
-                let _ = self.manager.unregister(old);
-            }
-        }
-        self.set_dispatcher(None);
+    fn register_native(&self, key: HotKey) -> CoreResult<()> {
+        self.manager.register(key).map_err(|e| {
+            let detail = if matches!(e, global_hotkey::Error::AlreadyRegistered(_)) {
+                "组合键已被其他程序或 Windows 占用".into()
+            } else {
+                e.to_string()
+            };
+            CoreError::Other(format!("注册全局快捷键失败：{detail}"))
+        })
     }
 
-    /// 注册并记忆新的全局快捷键；若当前总开关处于禁用状态，则仅记忆配置不向系统注册。
+    fn unregister_native(&self, key: HotKey) -> CoreResult<()> {
+        self.manager.unregister(key)
+            .map_err(|e| CoreError::Other(format!("取消注册全局快捷键失败：{e}")))
+    }
+
+    /// 启动时配置已落盘。即使注册失败，也保留目标组合供托盘重新启用时重试。
     pub fn register(&self, accelerator: &str) -> CoreResult<()> {
-        let new_hotkey = parse_accelerator(accelerator)?;
-        let normalized_str = accelerator.trim().to_string();
+        let key = parse_accelerator(accelerator)?;
+        *self.current.lock().map_err(|e| CoreError::Other(e.to_string()))? =
+            Some((key, accelerator.trim().into()));
+        self.apply_registration()
+    }
 
-        let mut cur_guard = self
-            .current
-            .lock()
-            .map_err(|e| CoreError::Other(e.to_string()))?;
+    /// 先验证新组合可以注册，再保存设置；写盘失败则只撤回新的注册。
+    pub fn register_and_save(&self, accelerator: &str, save: impl FnOnce() -> CoreResult<()>) -> CoreResult<()> {
+        let key = parse_accelerator(accelerator)?;
+        let mut current = self.current.lock().map_err(|e| CoreError::Other(e.to_string()))?;
+        self.sync_registration(is_shortcut_enabled().then_some(key), save)?;
+        *current = Some((key, accelerator.trim().into()));
+        Ok(())
+    }
 
-        self.unregister_current_native();
-
-        if !SHORTCUT_ENABLED.load(Ordering::SeqCst) {
-            *cur_guard = Some((new_hotkey, normalized_str));
-            return Ok(());
+    fn sync_registration(&self, next: Option<HotKey>, save: impl FnOnce() -> CoreResult<()>) -> CoreResult<()> {
+        let mut registrations = self.registered.lock().map_err(|e| CoreError::Other(e.to_string()))?;
+        let cleanup = replace_registration(&mut registrations, next, |key| self.register_native(key),
+            |key| self.unregister_native(key), save)?;
+        self.set_dispatcher(registrations.active);
+        if let Some(error) = cleanup {
+            let _ = self.tx.try_send(HotkeyEvent::CleanupFailed(format!("新快捷键已保存，但旧快捷键无法释放：{error}")));
         }
-
-        self.manager
-            .register(new_hotkey)
-            .map_err(|e| CoreError::Other(format!("注册全局快捷键失败: {e}")))?;
-
-        if let Ok(mut reg_guard) = self.registered.lock() {
-            *reg_guard = Some(new_hotkey);
-        }
-        self.set_dispatcher(Some(new_hotkey));
-        *cur_guard = Some((new_hotkey, normalized_str));
         Ok(())
     }
 
@@ -305,41 +325,18 @@ impl HotkeyManager {
         self.registered
             .lock()
             .ok()
-            .is_some_and(|g| g.is_some())
+            .is_some_and(|g| g.active.is_some())
     }
 
     /// 按 `SHORTCUT_ENABLED` 同步当前快捷键在操作系统中的注册状态。
     pub fn apply_registration(&self) -> CoreResult<()> {
-        let current = self
-            .current
-            .lock()
-            .map_err(|e| CoreError::Other(e.to_string()))?
-            .clone();
-
-        let Some((hotkey, _)) = current else {
-            return Ok(());
+        let next = if is_shortcut_enabled() {
+            Some(self.current.lock().map_err(|e| CoreError::Other(e.to_string()))?
+                .as_ref().map(|(key, _)| *key).unwrap_or(parse_accelerator(DEFAULT_SHORTCUT)?))
+        } else {
+            None
         };
-
-        let already_registered = self
-            .registered
-            .lock()
-            .map_err(|e| CoreError::Other(e.to_string()))?
-            .is_some();
-
-        if SHORTCUT_ENABLED.load(Ordering::SeqCst) {
-            if !already_registered {
-                self.manager
-                    .register(hotkey)
-                    .map_err(|e| CoreError::Other(format!("注册全局快捷键失败: {e}")))?;
-                if let Ok(mut reg_guard) = self.registered.lock() {
-                    *reg_guard = Some(hotkey);
-                }
-                self.set_dispatcher(Some(hotkey));
-            }
-        } else if already_registered {
-            self.unregister_current_native();
-        }
-        Ok(())
+        self.sync_registration(next, || Ok(()))
     }
 
     /// 切换全局快捷键运行态开关；重挂失败时自动回滚并发送 `HotkeyEvent::EnabledChanged`。
@@ -354,27 +351,133 @@ impl HotkeyManager {
         Ok(())
     }
 
-    /// 录制前临时从操作系统卸载当前快捷键（保留 `current` 配置以便恢复）。
-    pub fn unregister_for_recording(&self) {
-        self.unregister_current_native();
-    }
-
-    /// 录制结束后按当前 `SHORTCUT_ENABLED` 状态重新恢复注册（忽略错误以免抬高到 UI）。
-    pub fn restore_after_recording(&self) {
-        let _ = self.apply_registration();
-    }
 }
 
 impl Drop for HotkeyManager {
     fn drop(&mut self) {
-        self.unregister_current_native();
+        if let Ok(registrations) = self.registered.lock() {
+            for key in [registrations.active, registrations.pending_release].into_iter().flatten() {
+                let _ = self.unregister_native(key);
+            }
+        }
+        self.set_dispatcher(None);
     }
+}
+
+#[derive(Default)]
+struct Registrations {
+    active: Option<HotKey>,
+    // 罕见的 Win32 注销失败：不分发这个键，下次操作时先重试注销。
+    pending_release: Option<HotKey>,
+}
+
+fn replace_registration(
+    registrations: &mut Registrations,
+    next: Option<HotKey>,
+    register: impl Fn(HotKey) -> CoreResult<()>,
+    unregister: impl Fn(HotKey) -> CoreResult<()>,
+    save: impl FnOnce() -> CoreResult<()>,
+) -> CoreResult<Option<CoreError>> {
+    if let Some(key) = registrations.pending_release {
+        unregister(key)?;
+        registrations.pending_release = None;
+    }
+    let previous = registrations.active;
+    if previous == next {
+        save()?;
+        return Ok(None);
+    }
+    let Some(key) = next else {
+        // 禁用时没有候选绑定；若取消注册失败，保留当前状态。
+        if let Some(previous) = previous {
+            unregister(previous)?;
+            registrations.active = None;
+        }
+        save()?;
+        return Ok(None);
+    };
+    // 新旧组合短暂共存；直到保存成功才释放旧组合，避免被别的应用抢占。
+    register(key)?;
+    if let Err(error) = save() {
+        if let Err(rollback) = unregister(key) {
+            registrations.pending_release = Some(key);
+            return Err(CoreError::Other(format!("{error}；撤回新快捷键失败：{rollback}")));
+        }
+        return Err(error);
+    }
+    registrations.active = Some(key);
+    if let Some(previous) = previous && let Err(error) = unregister(previous) {
+        registrations.pending_release = Some(previous);
+        // 已落盘且新键已注册，只报告旧注册清理失败。
+        return Ok(Some(error));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use global_hotkey::hotkey::Code;
+
+    #[test]
+    fn conflicting_shortcut_keeps_the_old_binding_and_skips_the_save() {
+        let old = parse_accelerator("Ctrl+K").unwrap();
+        let new = parse_accelerator("Alt+K").unwrap();
+        let mut registered = Registrations { active: Some(old), ..Default::default() };
+        let result = replace_registration(&mut registered, Some(new), |key| {
+            assert_eq!(key, new);
+            Err(CoreError::Other("冲突".into()))
+        }, |_| panic!("旧键不应被取消注册"), || panic!("冲突时不应保存"));
+        assert!(result.is_err());
+        assert_eq!(registered.active, Some(old));
+    }
+
+    #[test]
+    fn failed_config_write_never_releases_the_old_shortcut() {
+        use bangumini_core::config::{load_native_config, save_native_config};
+        use bangumini_core::models::NativeConfig;
+        use std::cell::RefCell;
+
+        let old = parse_accelerator("Ctrl+K").unwrap();
+        let new = parse_accelerator("Alt+K").unwrap();
+        let mut registered = Registrations { active: Some(old), ..Default::default() };
+        let bindings = RefCell::new(vec![old]);
+        let dir = std::env::temp_dir().join(format!("bangumini-hotkey-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = NativeConfig::default();
+        cfg.shortcut.accelerator = "Ctrl+K".into();
+        // 临时文件位置是一个目录：只让本次写入失败，不动原配置。
+        save_native_config(&path, &cfg).unwrap();
+        std::fs::create_dir(dir.join("config.json.tmp")).unwrap();
+        cfg.shortcut.accelerator = "Alt+K".into();
+        let result = replace_registration(&mut registered, Some(new), |key| {
+            bindings.borrow_mut().push(key);
+            Ok(())
+        }, |key| {
+            assert_eq!(key, new, "失败前后始终保留旧注册");
+            bindings.borrow_mut().retain(|&item| item != key);
+            Ok(())
+        }, || save_native_config(&path, &cfg));
+        let stored = load_native_config(&path).unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err());
+        assert_eq!(stored.shortcut.accelerator, "Ctrl+K");
+        assert_eq!(*bindings.borrow(), [old]);
+        assert_eq!(registered.active, Some(old));
+    }
+
+    #[test]
+    fn unchanged_or_disabled_shortcut_saves_without_touching_the_os() {
+        for binding in [None, Some(parse_accelerator("Ctrl+K").unwrap())] {
+            let mut registered = Registrations { active: binding, ..Default::default() };
+            let mut saved = false;
+            replace_registration(&mut registered, binding, |_| panic!("不应注册"),
+                |_| panic!("不应取消注册"), || { saved = true; Ok(()) }).unwrap();
+            assert!(saved);
+            assert_eq!(registered.active, binding);
+        }
+    }
 
     #[test]
     fn parses_valid_accelerators_including_cmd_or_ctrl_and_aliases() {

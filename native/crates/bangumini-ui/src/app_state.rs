@@ -64,7 +64,7 @@ use bangumini_core::updater::{
 use bangumini_platform::clipboard::write_clipboard_text;
 use bangumini_platform::distribution::{DistributionKind, detect_distribution_kind};
 use bangumini_platform::hotkey::set_fullscreen_suppress_enabled;
-use bangumini_platform::hotkey_recorder::HotkeyRecordEvent;
+use bangumini_platform::hotkey_recorder::{HotkeyRecordEvent, HotkeyRecordOutcome, HotkeyRecordUpdate};
 use bangumini_platform::keyring_store::{
     WindowsAuthCredentialStore, WindowsOffsetSyncSecretStorage,
 };
@@ -167,15 +167,16 @@ pub enum ShellAction {
     SetPinned(bool),
     RegisterGlobalShortcut(String),
     SetFullscreenSuppress(bool),
-    StartHotkeyRecording,
-    StopHotkeyRecording,
+    StartHotkeyRecording(u64),
+    StopHotkeyRecording(u64),
+    SaveGlobalShortcut { request: u64, accelerator: String },
     Quit,
 }
 
 /// 后台事件流发往 GPUI `AppState` 的信号。
 #[derive(Debug, Clone)]
 enum AppSignal {
-    Notify,
+    CancelShortcutRecording,
     AuthChanged { revision: u64 },
     AuthInvalidated { revision: u64 },
     QueueChanged,
@@ -184,7 +185,8 @@ enum AppSignal {
     OffsetsChanged,
     OffsetSyncStatusChanged,
     AutoRefreshRequested,
-    HotkeyRecorded(HotkeyRecordEvent),
+    HotkeyRecordingUpdated(HotkeyRecordEvent),
+    HotkeyError(String),
     HotkeyToggleChanged(bool),
     CheckUpdateOnFocus,
     ShowWindowRequested,
@@ -306,9 +308,60 @@ impl OffsetSyncStorageFactory for ProxyAwareOffsetSyncFactory {
 #[derive(Debug, Clone)]
 pub enum AppSignalBridge {
     WindowVisibilityChanged(bool),
-    HotkeyRecorded(HotkeyRecordEvent),
+    WindowDeactivated,
+    HotkeyRecordingUpdated(HotkeyRecordEvent),
+    HotkeyError(String),
     HotkeyEnabledChanged(bool),
     ShowWindowRequested,
+}
+
+#[derive(Default)]
+struct ShortcutEdit {
+    next_id: u64,
+    recording: Option<ShortcutRecording>,
+    saving: Option<u64>,
+    error: Option<String>,
+}
+
+struct ShortcutRecording {
+    session: u64,
+    preview: Option<String>,
+}
+
+impl ShortcutEdit {
+    fn next_request(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn start_recording(&mut self, session: u64) {
+        self.recording = Some(ShortcutRecording { session, preview: None });
+    }
+
+    fn is_recording_session(&self, session: u64) -> bool {
+        self.recording.as_ref().is_some_and(|recording| recording.session == session)
+    }
+
+    fn stop_recording(&mut self) -> Option<u64> {
+        self.recording.take().map(|recording| recording.session)
+    }
+
+    fn update_recording_preview(&mut self, session: u64, preview: Option<String>) -> bool {
+        let Some(recording) = self.recording.as_mut() else { return false };
+        if recording.session != session || recording.preview == preview {
+            return false;
+        }
+        recording.preview = preview;
+        true
+    }
+
+    fn finish_recording(&mut self, session: u64, outcome: HotkeyRecordOutcome) -> Option<HotkeyRecordOutcome> {
+        if !self.is_recording_session(session) {
+            return None;
+        }
+        self.stop_recording();
+        Some(outcome)
+    }
 }
 
 /// 中央 GPUI 状态与核心业务服务协调器。
@@ -384,7 +437,7 @@ pub struct AppState {
     update_checking: bool,
     last_migration_error: Option<String>,
     startup_warning: Option<String>,
-    last_recorded_hotkey: Option<HotkeyRecordEvent>,
+    shortcut_edit: ShortcutEdit,
     shortcut_enabled_runtime: bool,
 }
 
@@ -735,7 +788,7 @@ impl AppState {
             update_checking: false,
             last_migration_error: None,
             startup_warning,
-            last_recorded_hotkey: None,
+            shortcut_edit: ShortcutEdit::default(),
             shortcut_enabled_runtime: true,
         };
 
@@ -755,10 +808,12 @@ impl AppState {
                 if visible {
                     AppSignal::CheckUpdateOnFocus
                 } else {
-                    AppSignal::Notify
+                    AppSignal::CancelShortcutRecording
                 }
             }
-            AppSignalBridge::HotkeyRecorded(ev) => AppSignal::HotkeyRecorded(ev),
+            AppSignalBridge::WindowDeactivated => AppSignal::CancelShortcutRecording,
+            AppSignalBridge::HotkeyError(error) => AppSignal::HotkeyError(error),
+            AppSignalBridge::HotkeyRecordingUpdated(ev) => AppSignal::HotkeyRecordingUpdated(ev),
             AppSignalBridge::HotkeyEnabledChanged(enabled) => {
                 AppSignal::HotkeyToggleChanged(enabled)
             }
@@ -785,9 +840,6 @@ impl AppState {
 
     fn handle_signal(&mut self, signal: AppSignal, cx: &mut Context<Self>) {
         match signal {
-            AppSignal::Notify => {
-                cx.notify();
-            }
             AppSignal::AuthChanged { revision } => {
                 self.session_revision = revision;
                 self.authenticated = self.auth_manager.is_logged_in();
@@ -863,8 +915,37 @@ impl AppState {
                     self.consume_and_run_auto_refresh(cx);
                 }
             }
-            AppSignal::HotkeyRecorded(ev) => {
-                self.last_recorded_hotkey = Some(ev);
+            AppSignal::HotkeyRecordingUpdated(ev) => match ev.update {
+                HotkeyRecordUpdate::Preview(preview) => {
+                    if self.shortcut_edit.update_recording_preview(ev.session, preview) {
+                        cx.notify();
+                    }
+                }
+                HotkeyRecordUpdate::Finished(outcome) => {
+                    if let Some(outcome) = self.shortcut_edit.finish_recording(ev.session, outcome) {
+                        match outcome {
+                            HotkeyRecordOutcome::Recorded(acc) if self.route == Route::Settings => {
+                                self.request_shortcut_change(acc, cx);
+                            }
+                            HotkeyRecordOutcome::Failed(error) => self.shortcut_edit.error = Some(error),
+                            _ => {}
+                        }
+                        cx.notify();
+                    }
+                }
+            },
+            AppSignal::CancelShortcutRecording => {
+                self.stop_hotkey_recording(cx);
+                cx.notify();
+            }
+            AppSignal::HotkeyError(error) => {
+                self.shortcut_edit.error = Some(error.clone());
+                self.show_toast(ToastRequest {
+                    message: error,
+                    variant: ToastVariant::Error,
+                    width: None,
+                    duration_ms: Some(3600),
+                });
                 cx.notify();
             }
             AppSignal::HotkeyToggleChanged(enabled) => {
@@ -1361,21 +1442,44 @@ impl AppState {
         self.set_sidebar_collapsed(next, cx);
     }
 
-    pub fn set_shortcut_accelerator(
-        &mut self,
-        accelerator: String,
-        cx: &mut Context<Self>,
-    ) -> CoreResult<()> {
-        let trimmed = accelerator.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(CoreError::Validation("快捷键不能为空".to_string()));
+    pub fn request_shortcut_change(&mut self, accelerator: String, cx: &mut Context<Self>) {
+        if self.shortcut_edit.saving.is_some() {
+            return;
         }
-        self.update_config(|cfg| cfg.shortcut.accelerator = trimmed.clone())?;
-        let _ = self
-            .shell_tx
-            .try_send(ShellAction::RegisterGlobalShortcut(trimmed));
+        self.stop_hotkey_recording(cx);
+        self.shortcut_edit.error = None;
+        let request = self.shortcut_edit.next_request();
+        if self.shell_tx.try_send(ShellAction::SaveGlobalShortcut { request, accelerator }).is_ok() {
+            self.shortcut_edit.saving = Some(request);
+        } else {
+            self.shortcut_edit.error = Some("无法保存快捷键：应用窗口正在关闭".into());
+        }
         cx.notify();
-        Ok(())
+    }
+
+    /// 壳层同步确认系统注册；只有候选配置成功落盘才替换内存中的显示值。
+    pub fn complete_shortcut_change(
+        &mut self,
+        request: u64,
+        accelerator: String,
+        apply: impl FnOnce(&str, &mut dyn FnMut() -> CoreResult<()>) -> CoreResult<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shortcut_edit.saving != Some(request) {
+            return;
+        }
+        let mut next = self.config.clone();
+        next.shortcut.accelerator = accelerator.trim().into();
+        let result = apply(&next.shortcut.accelerator, &mut || {
+            save_native_config(&self.paths.config_path, &next)
+                .map_err(|err| CoreError::Other(format!("无法保存快捷键设置：{err}")))
+        });
+        match result {
+            Ok(()) => self.config = next,
+            Err(error) => self.shortcut_edit.error = Some(error.to_string()),
+        }
+        self.shortcut_edit.saving = None;
+        cx.notify();
     }
 
     pub fn set_fullscreen_suppress(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1391,17 +1495,45 @@ impl AppState {
         self.shortcut_enabled_runtime
     }
 
-    pub fn last_recorded_hotkey(&self) -> Option<&HotkeyRecordEvent> {
-        self.last_recorded_hotkey.as_ref()
+    pub fn is_hotkey_recording(&self) -> bool {
+        self.shortcut_edit.recording.is_some()
     }
 
-    pub fn start_hotkey_recording(&mut self) {
-        self.last_recorded_hotkey = None;
-        let _ = self.shell_tx.try_send(ShellAction::StartHotkeyRecording);
+    pub fn is_hotkey_recording_session(&self, session: u64) -> bool {
+        self.shortcut_edit.is_recording_session(session)
     }
 
-    pub fn stop_hotkey_recording(&self) {
-        let _ = self.shell_tx.try_send(ShellAction::StopHotkeyRecording);
+    pub fn hotkey_recording_preview(&self) -> Option<&str> {
+        self.shortcut_edit.recording.as_ref()?.preview.as_deref()
+    }
+
+    pub fn is_saving_hotkey(&self) -> bool {
+        self.shortcut_edit.saving.is_some()
+    }
+
+    pub fn shortcut_error(&self) -> Option<&str> {
+        self.shortcut_edit.error.as_deref()
+    }
+
+    pub fn start_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if self.route != Route::Settings || self.is_saving_hotkey() || self.is_hotkey_recording() {
+            return;
+        }
+        self.shortcut_edit.error = None;
+        let session = self.shortcut_edit.next_request();
+        if self.shell_tx.try_send(ShellAction::StartHotkeyRecording(session)).is_ok() {
+            self.shortcut_edit.start_recording(session);
+        } else {
+            self.shortcut_edit.error = Some("无法启动快捷键录制：应用窗口正在关闭".into());
+        }
+        cx.notify();
+    }
+
+    pub fn stop_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.shortcut_edit.stop_recording() {
+            let _ = self.shell_tx.try_send(ShellAction::StopHotkeyRecording(session));
+            cx.notify();
+        }
     }
 
     pub fn rerun_webview2_migration(&mut self, cx: &mut Context<Self>) {
@@ -2912,7 +3044,7 @@ impl AppState {
             update_checking: false,
             last_migration_error: None,
             startup_warning: None,
-            last_recorded_hotkey: None,
+            shortcut_edit: ShortcutEdit::default(),
             shortcut_enabled_runtime: true,
         }
     }
@@ -2936,6 +3068,47 @@ static _BOOT_UNUSED_GUARD: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_recording_event_cannot_finish_the_next_session() {
+        let mut edit = ShortcutEdit::default();
+        let old = edit.next_request();
+        let next = edit.next_request();
+        edit.start_recording(next);
+        let late = HotkeyRecordOutcome::Recorded("Alt+K".into());
+        assert_eq!(edit.finish_recording(old, late), None);
+        assert!(edit.is_recording_session(next));
+        let failed = HotkeyRecordOutcome::Failed("钩子启动失败".into());
+        assert_eq!(edit.finish_recording(next, failed.clone()), Some(failed.clone()));
+        assert_eq!(edit.finish_recording(next, failed), None);
+        assert!(edit.recording.is_none());
+    }
+
+    #[test]
+    fn recording_preview_is_transient_and_scoped_to_the_session() {
+        let mut edit = ShortcutEdit::default();
+        let first = edit.next_request();
+        edit.start_recording(first);
+        assert!(edit.update_recording_preview(first, Some("Ctrl".into())));
+        assert!(!edit.update_recording_preview(first, Some("Ctrl".into())));
+        assert!(edit.update_recording_preview(first, Some("Ctrl+K".into())));
+        assert!(edit.is_recording_session(first));
+        assert!(edit.saving.is_none());
+        assert_eq!(edit.stop_recording(), Some(first));
+        assert!(!edit.update_recording_preview(first, Some("Ctrl+K".into())));
+
+        let second = edit.next_request();
+        edit.start_recording(second);
+        assert!(edit.recording.as_ref().unwrap().preview.is_none());
+        assert!(edit.update_recording_preview(second, Some("Alt".into())));
+        assert!(!edit.update_recording_preview(first, None));
+        assert_eq!(edit.recording.as_ref().unwrap().preview.as_deref(), Some("Alt"));
+        assert!(edit.update_recording_preview(second, None));
+        assert!(edit.update_recording_preview(second, Some("Alt+K".into())));
+        let finished = HotkeyRecordOutcome::Recorded("Alt+K".into());
+        assert_eq!(edit.finish_recording(second, finished.clone()), Some(finished));
+        assert!(edit.recording.is_none());
+    }
 
     struct TempDir(std::path::PathBuf);
 

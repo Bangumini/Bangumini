@@ -1,17 +1,8 @@
-//! 全局快捷键录制器组件（1:1 对齐 `src/components/ShortcutRecorder.tsx`）。
-//!
-//! 功能：
-//! - 通过 `AppState::start_hotkey_recording` / `stop_hotkey_recording` 驱动
-//!   `bangumini_platform::hotkey_recorder` (`WH_KEYBOARD_LL` + `async_channel`)
-//!   与 `hotkey` 临时卸载/恢复；
-//! - 捕获 `Win+...`、`Alt+Space` 等系统保留组合键；
-//! - 裸 `Esc` 取消录制；
-//! - 展示运行时全局快捷键开关提示及「恢复默认」按钮。
+//! 设置页的全局快捷键录制控件。
 
 use std::rc::Rc;
 
 use bangumini_core::models::DEFAULT_SHORTCUT_ACCELERATOR;
-use bangumini_platform::hotkey_recorder::HotkeyRecordEvent;
 use gpui_kit::component::{h_flex, label::Label, v_flex};
 use gpui_kit::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -56,118 +47,47 @@ pub fn format_accelerator(accelerator: &str) -> String {
 pub struct ShortcutRecorder {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
-    recording: bool,
-    error: Option<String>,
-    last_rendered_accel: String,
-    last_rendered_enabled: bool,
     recording_barrier_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
 impl ShortcutRecorder {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (keymap, last_rendered_accel, last_rendered_enabled) = {
-            let state = app_state.read(cx);
-            (
-                state.keymap().clone(),
-                state.config().shortcut.accelerator.clone(),
-                state.is_shortcut_enabled_runtime(),
-            )
-        };
+        let keymap = app_state.read(cx).keymap().clone();
         let recording_barrier_handle = ShortcutRegistrationHandle::new(keymap);
         cx.observe(&app_state, |this, state, cx| {
-            this.on_app_state_changed(&state, cx);
-        })
-        .detach();
+            if !state.read(cx).is_hotkey_recording() {
+                this.recording_barrier_handle.unregister();
+            }
+            if *state.read(cx).route() == Route::Settings {
+                cx.notify();
+            }
+        }).detach();
 
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
-            recording: false,
-            error: None,
-            last_rendered_accel,
-            last_rendered_enabled,
             recording_barrier_handle,
         }
     }
 
     /// 折叠设置分区或离开设置页时中止正在进行的录制并恢复原热键。
     pub fn stop_if_recording(&mut self, cx: &mut Context<Self>) {
-        if self.recording {
-            self.recording = false;
-            self.recording_barrier_handle.unregister();
-            self.app_state.read(cx).stop_hotkey_recording();
-            cx.notify();
-        }
-    }
-
-    fn on_app_state_changed(&mut self, state_ent: &Entity<AppState>, cx: &mut Context<Self>) {
-        let (in_settings, accel, enabled, recorded_event) = {
-            let state = state_ent.read(cx);
-            (
-                *state.route() == Route::Settings,
-                state.config().shortcut.accelerator.clone(),
-                state.is_shortcut_enabled_runtime(),
-                state.last_recorded_hotkey().cloned(),
-            )
-        };
-
-        if !self.recording {
-            if in_settings
-                && (accel != self.last_rendered_accel || enabled != self.last_rendered_enabled)
-            {
-                self.last_rendered_accel = accel;
-                self.last_rendered_enabled = enabled;
-                cx.notify();
-            }
-            return;
-        }
-
-        if !in_settings {
-            self.stop_if_recording(cx);
-            return;
-        }
-
-        if let Some(ev) = recorded_event {
-            self.recording = false;
-            self.recording_barrier_handle.unregister();
-            match ev {
-                HotkeyRecordEvent::Recorded(acc) => {
-                    let res = state_ent.update(cx, |s, cx| s.set_shortcut_accelerator(acc, cx));
-                    match res {
-                        Ok(()) => {
-                            self.error = None;
-                        }
-                        Err(err) => {
-                            self.error = Some(err.to_string());
-                        }
-                    }
-                }
-                HotkeyRecordEvent::Cancelled => {
-                    self.error = None;
-                }
-            }
-        }
-        cx.notify();
+        self.recording_barrier_handle.unregister();
+        self.app_state.update(cx, |state, cx| state.stop_hotkey_recording(cx));
     }
 
     fn sync_recording_barrier(&mut self, cx: &Context<Self>) {
-        if !self.recording {
+        if !self.app_state.read(cx).is_hotkey_recording() {
             self.recording_barrier_handle.unregister();
             return;
         }
 
         let self_weak = cx.entity().downgrade();
-        let app_for_cancel = self.app_state.clone();
         let bindings = vec![
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Escape").stop_propagation(true),
                 Rc::new(move |_, _, cx| {
-                    app_for_cancel.read(cx).stop_hotkey_recording();
-                    let _ = self_weak.update(cx, |this, cx| {
-                        this.recording = false;
-                        this.error = None;
-                        cx.notify();
-                    });
+                    let _ = self_weak.update(cx, |this, cx| this.stop_if_recording(cx));
                 }),
             ),
             GpuiShortcutBinding::new(
@@ -187,38 +107,20 @@ impl ShortcutRecorder {
     }
 
     fn toggle_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recording {
+        let state = self.app_state.read(cx);
+        if state.is_hotkey_recording() {
             self.stop_if_recording(cx);
-        } else {
-            self.recording = true;
-            self.error = None;
+        } else if !state.is_saving_hotkey() {
             self.focus_handle.focus(window, cx);
-            self.app_state.update(cx, |s, _| {
-                s.start_hotkey_recording();
-            });
-            cx.notify();
+            self.app_state.update(cx, |state, cx| state.start_hotkey_recording(cx));
         }
     }
 
     fn reset_default(&mut self, cx: &mut Context<Self>) {
         self.stop_if_recording(cx);
-        let res = self.app_state.update(cx, |s, cx| {
-            s.set_shortcut_accelerator(DEFAULT_SHORTCUT_ACCELERATOR.to_string(), cx)
+        self.app_state.update(cx, |state, cx| {
+            state.request_shortcut_change(DEFAULT_SHORTCUT_ACCELERATOR.to_string(), cx);
         });
-        match res {
-            Ok(()) => self.error = None,
-            Err(err) => self.error = Some(err.to_string()),
-        }
-        cx.notify();
-    }
-}
-
-impl Drop for ShortcutRecorder {
-    fn drop(&mut self) {
-        self.recording_barrier_handle.unregister();
-        if self.recording {
-            bangumini_platform::hotkey_recorder::stop();
-        }
     }
 }
 
@@ -235,11 +137,16 @@ impl Render for ShortcutRecorder {
         let state = self.app_state.read(cx);
         let accelerator = state.config().shortcut.accelerator.clone();
         let enabled = state.is_shortcut_enabled_runtime();
-        self.last_rendered_accel = accelerator.clone();
-        self.last_rendered_enabled = enabled;
+        let recording = state.is_hotkey_recording();
+        let saving = state.is_saving_hotkey();
+        let error = state.shortcut_error().map(str::to_owned);
 
-        let display = if self.recording {
-            "按下快捷键…  (Esc 取消)".to_string()
+        let display = if recording {
+            state.hotkey_recording_preview()
+                .map(format_accelerator)
+                .unwrap_or_else(|| "按下快捷键…".to_string())
+        } else if saving {
+            "正在保存快捷键…".to_string()
         } else {
             format_accelerator(&accelerator)
         };
@@ -252,19 +159,19 @@ impl Render for ShortcutRecorder {
             .py_2()
             .rounded_md()
             .border_1()
-            .border_color(if self.recording {
+            .border_color(if recording {
                 RaycastTokens::accent()
             } else {
                 RaycastTokens::line()
             })
-            .bg(if self.recording {
+            .bg(if recording {
                 RaycastTokens::accent_soft()
             } else {
                 RaycastTokens::elevated()
             })
             .cursor_pointer()
-            .hover(|s| {
-                if self.recording {
+            .hover(move |s| {
+                if recording {
                     s
                 } else {
                     s.border_color(RaycastTokens::line_strong())
@@ -278,9 +185,11 @@ impl Render for ShortcutRecorder {
                 this.toggle_recording(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if this.recording {
+                if this.app_state.read(cx).is_hotkey_recording() {
                     cx.stop_propagation();
-                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape")
+                        && !event.keystroke.modifiers.modified()
+                    {
                         this.stop_if_recording(cx);
                     }
                 }
@@ -288,7 +197,7 @@ impl Render for ShortcutRecorder {
             .child(
                 Label::new(display)
                     .text_xs()
-                    .text_color(if self.recording {
+                    .text_color(if recording {
                         RaycastTokens::accent()
                     } else {
                         RaycastTokens::fg()
@@ -315,11 +224,16 @@ impl Render for ShortcutRecorder {
                     .text_color(RaycastTokens::fg_secondary()),
             );
 
-        let hint: (String, gpui_kit::Hsla) = if let Some(ref err) = self.error {
-            (err.clone(), RaycastTokens::danger())
+        let hint: (String, gpui_kit::Hsla) = if let Some(err) = error {
+            (err, RaycastTokens::danger())
+        } else if recording {
+            (
+                "松开整组按键后保存 · Esc 取消".to_string(),
+                RaycastTokens::fg_tertiary(),
+            )
         } else if enabled {
             (
-                "点击后按下组合键录制（支持 Win+… / Alt+Space）".to_string(),
+                "点击后按下组合键。Windows 或其他程序已占用的组合键无法注册".to_string(),
                 RaycastTokens::fg_tertiary(),
             )
         } else {

@@ -1,262 +1,170 @@
 //! Windows 低级键盘钩子录制器（`WH_KEYBOARD_LL`）。
-//!
-//! 直接移植自 `src-tauri/src/hotkey_recorder.rs`：
-//! - 独立钩子线程安装 `WH_KEYBOARD_LL`，通过 `PeekMessageW(..., PM_NOREMOVE)` 强制创建消息队列并运行 `GetMessageW` 循环；
-//! - `GENERATION` 世代号防止 `stop()` 后立刻 `start()` 时旧线程清理覆盖新会话状态；
-//! - 裸 `Esc` 取消录制；捕获到带修饰键的组合键后吞掉全部按键直到所有修饰键松开再退出循环（避免 `Win`/`Alt` 泄漏到开始菜单或系统菜单）；
-//! - 通过 `async_channel::Sender<HotkeyRecordEvent>` 向 GPUI 异步推送录制结果。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, OnceLock, mpsc};
-
-use async_channel::{Receiver, Sender};
 use bangumini_core::traits::{CoreError, CoreResult};
+use async_channel::Sender;
 
-/// 快捷键录制事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HotkeyRecordEvent {
+pub struct HotkeyRecordEvent {
+    pub session: u64,
+    pub update: HotkeyRecordUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyRecordUpdate {
+    Preview(Option<String>),
+    Finished(HotkeyRecordOutcome),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyRecordOutcome {
     Recorded(String),
     Cancelled,
+    Failed(String),
 }
 
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
-const VK_MENU: u32 = 0x12; // Alt
+const VK_MENU: u32 = 0x12;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
 
-static EVENT_SENDER: OnceLock<StdMutex<Option<Sender<HotkeyRecordEvent>>>> = OnceLock::new();
-static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static CAPTURED: AtomicBool = AtomicBool::new(false);
-/// 录制会话世代号。每次 `start()` 递增；线程退出清理时只允许当前世代复位全局状态。
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-fn sender_slot() -> &'static StdMutex<Option<Sender<HotkeyRecordEvent>>> {
-    EVENT_SENDER.get_or_init(|| StdMutex::new(None))
-}
-
-fn emit(event: HotkeyRecordEvent) {
-    if let Ok(guard) = sender_slot().lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.try_send(event);
-        }
-    }
-}
-
-/// 查询当前是否正在录制全局快捷键。
-pub fn is_recording() -> bool {
-    ACTIVE.load(Ordering::SeqCst)
-}
-
-/// 启动低级键盘钩子录制，并返回接收 `HotkeyRecordEvent` 的异步通道。
-pub fn start() -> CoreResult<Receiver<HotkeyRecordEvent>> {
-    let (tx, rx) = async_channel::unbounded();
-    start_with_sender(tx)?;
-    Ok(rx)
-}
-
-/// 使用外部提供的 `async_channel::Sender` 启动低级键盘钩子录制。
-pub fn start_with_sender(tx: Sender<HotkeyRecordEvent>) -> CoreResult<()> {
-    if let Ok(mut guard) = sender_slot().lock() {
-        *guard = Some(tx);
-    }
-
-    #[cfg(not(windows))]
-    {
-        return Err(CoreError::Other(
-            "hotkey recorder is only supported on Windows".to_string(),
-        ));
-    }
-
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::System::Threading::GetCurrentThreadId;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW,
-            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        };
-
-        // 已在录制中则复用现有钩子会话（仅替换事件发送端）
-        if ACTIVE.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        CAPTURED.store(false, Ordering::SeqCst);
-        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-
-        std::thread::spawn(move || unsafe {
-            if GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
-
-            let hmod = GetModuleHandleW(None).unwrap_or_default();
-            let hook = match SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(low_level_keyboard_proc),
-                Some(HINSTANCE(hmod.0)),
-                0,
-            ) {
-                Ok(h) => {
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                    let _ = ready_tx.send(Ok(()));
-                    h
-                }
-                Err(e) => {
-                    if GENERATION.load(Ordering::SeqCst) == generation {
-                        ACTIVE.store(false, Ordering::SeqCst);
-                        HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-                    }
-                    let _ = ready_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-
-            if !ACTIVE.load(Ordering::SeqCst) {
-                let _ = UnhookWindowsHookEx(hook);
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    ACTIVE.store(false, Ordering::SeqCst);
-                    HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-                }
-                return;
-            }
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            let _ = UnhookWindowsHookEx(hook);
-            if GENERATION.load(Ordering::SeqCst) == generation {
-                ACTIVE.store(false, Ordering::SeqCst);
-                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-            }
-        });
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(CoreError::Other(format!("SetWindowsHookExW failed: {e}"))),
-            Err(_) => Err(CoreError::Other(
-                "hook thread terminated before install".to_string(),
-            )),
-        }
-    }
-}
-
-/// 停止快捷键录制并通知钩子消息循环退出。
-pub fn stop() {
-    ACTIVE.store(false, Ordering::SeqCst);
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-
-        let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn low_level_keyboard_proc(
-    code: i32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, PostQuitMessage, WM_KEYDOWN, WM_KEYUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
-    };
-
-    unsafe {
-        if code == HC_ACTION as i32 {
-            if !ACTIVE.load(Ordering::SeqCst) {
-                PostQuitMessage(0);
-                return CallNextHookEx(None, code, wparam, lparam);
-            }
-
-            let msg = wparam.0 as u32;
-            let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let vk = kbd.vkCode;
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-
-            if is_down && !CAPTURED.load(Ordering::SeqCst) {
-                if vk == VK_ESCAPE && !any_modifier_pressed() {
-                    emit(HotkeyRecordEvent::Cancelled);
-                    CAPTURED.store(true, Ordering::SeqCst);
-                    PostQuitMessage(0);
-                    return LRESULT(1);
-                }
-
-                if !is_modifier_vk(vk) {
-                    if let Some(acc) = build_accelerator(vk) {
-                        emit(HotkeyRecordEvent::Recorded(acc));
-                        CAPTURED.store(true, Ordering::SeqCst);
-                    }
-                }
-                return LRESULT(1);
-            }
-
-            if is_up {
-                if CAPTURED.load(Ordering::SeqCst) && !any_modifier_pressed() {
-                    PostQuitMessage(0);
-                }
-                return LRESULT(1);
-            }
-
-            if is_down {
-                return LRESULT(1);
-            }
-        }
-
-        CallNextHookEx(None, code, wparam, lparam)
-    }
-}
-
-#[cfg(windows)]
-fn key_down(vk: u32) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
-}
-
-#[cfg(windows)]
-fn any_modifier_pressed() -> bool {
-    key_down(VK_CONTROL)
-        || key_down(VK_MENU)
-        || key_down(VK_SHIFT)
-        || key_down(VK_LWIN)
-        || key_down(VK_RWIN)
-}
-
 pub fn is_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk,
-        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | 0xA0..=0xA5
-    )
+    matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | 0xA0..=0xA5)
+}
+
+#[cfg(any(windows, test))]
+struct RecordedKeys {
+    held: [bool; 256],
+    preheld: [bool; 256],
+    result: Option<HotkeyRecordOutcome>,
+    preview: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl RecordedKeys {
+    fn new(preheld: impl IntoIterator<Item = u32>) -> Self {
+        let mut held = [false; 256];
+        for vk in preheld {
+            held[vk as usize] = true;
+        }
+        Self { held, preheld: held, result: None, preview: None }
+    }
+
+    /// 被钩子吞掉的修饰键不会可靠地反映在 GetAsyncKeyState 中。
+    fn handle(&mut self, vk: u32, down: bool) -> bool {
+        if self.finished() {
+            return false;
+        }
+        let index = vk as usize;
+        let Some(held) = self.held.get_mut(index) else { return false };
+        let fresh_press = down && !*held;
+        *held = down;
+        if self.preheld[index] {
+            if !down {
+                self.preheld[index] = false;
+            }
+            return false;
+        }
+        if fresh_press && self.result.is_none() && !is_modifier_vk(vk) {
+            let [ctrl, win, alt, shift] = self.modifiers();
+            self.result = if vk == VK_ESCAPE && !(ctrl || win || alt || shift) {
+                Some(HotkeyRecordOutcome::Cancelled)
+            } else {
+                format_accelerator_from_parts(ctrl, win, alt, shift, vk)
+                    .map(HotkeyRecordOutcome::Recorded)
+            };
+        }
+        true
+    }
+
+    fn modifiers(&self) -> [bool; 4] {
+        [
+            self.held[0xA2] || self.held[0xA3],
+            self.held[VK_LWIN as usize] || self.held[VK_RWIN as usize],
+            self.held[0xA4] || self.held[0xA5],
+            self.held[0xA0] || self.held[0xA1],
+        ]
+    }
+
+    /// 捕获组合后锁定预览，避免依次松手时显示成另一个快捷键。
+    fn preview_change(&mut self) -> Option<HotkeyRecordUpdate> {
+        let next = match &self.result {
+            Some(HotkeyRecordOutcome::Recorded(accelerator)) => Some(accelerator.clone()),
+            Some(_) => None,
+            None => {
+                let [ctrl, win, alt, shift] = self.modifiers();
+                let modifiers = modifier_names(ctrl, win, alt, shift);
+                (!modifiers.is_empty()).then(|| modifiers.join("+"))
+            }
+        };
+        if self.preview == next {
+            return None;
+        }
+        self.preview = next.clone();
+        Some(HotkeyRecordUpdate::Preview(next))
+    }
+
+    fn finished(&self) -> bool {
+        self.result.is_some() && !self.held.iter().any(|&held| held)
+    }
+
+    fn take_result(&mut self) -> Option<HotkeyRecordOutcome> {
+        self.finished().then(|| self.result.take()).flatten()
+    }
+}
+
+/// 持有单次录制；释放时等待消息线程卸钩，不会与下一次录制重叠。
+pub struct HotkeyRecording {
+    pub session: u64,
+    #[cfg(windows)]
+    worker: win32::Worker,
+    #[cfg(windows)]
+    _dispatch_pause: DispatchPause,
+}
+
+impl HotkeyRecording {
+    pub fn start(session: u64, owner: isize, tx: Sender<HotkeyRecordEvent>) -> CoreResult<Self> {
+        #[cfg(windows)]
+        {
+            let dispatch_pause = DispatchPause::new();
+            Ok(Self { session, worker: win32::Worker::start(session, owner, tx)?, _dispatch_pause: dispatch_pause })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (session, owner, tx);
+            Err(CoreError::Other("当前平台不支持录制全局快捷键".into()))
+        }
+    }
 }
 
 #[cfg(windows)]
-fn build_accelerator(vk: u32) -> Option<String> {
-    format_accelerator_from_parts(
-        key_down(VK_CONTROL),
-        key_down(VK_LWIN) || key_down(VK_RWIN),
-        key_down(VK_MENU),
-        key_down(VK_SHIFT),
-        vk,
-    )
+impl Drop for HotkeyRecording {
+    fn drop(&mut self) {
+        self.worker.stop();
+    }
 }
+
+#[cfg(windows)]
+struct DispatchPause;
+
+#[cfg(windows)]
+impl DispatchPause {
+    fn new() -> Self {
+        super::hotkey::set_recording(true);
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DispatchPause {
+    fn drop(&mut self) {
+        super::hotkey::set_recording(false);
+    }
+}
+
+#[cfg(windows)]
+mod win32;
 
 /// 根据修饰键状态与虚拟键码生成标准加速器字符串（至少需要一个修饰键）。
 pub fn format_accelerator_from_parts(
@@ -270,27 +178,20 @@ pub fn format_accelerator_from_parts(
         return None;
     }
 
-    let mut mods: Vec<&str> = Vec::new();
-    if ctrl {
-        mods.push("Ctrl");
-    }
-    if super_key {
-        mods.push("Super");
-    }
-    if alt {
-        mods.push("Alt");
-    }
-    if shift {
-        mods.push("Shift");
-    }
-    if mods.is_empty() {
+    let mut parts = modifier_names(ctrl, super_key, alt, shift);
+    if parts.is_empty() {
         return None;
     }
-
     let key = key_name(vk)?;
-    let mut parts = mods;
     parts.push(&key);
     Some(parts.join("+"))
+}
+
+fn modifier_names(ctrl: bool, super_key: bool, alt: bool, shift: bool) -> Vec<&'static str> {
+    [(ctrl, "Ctrl"), (super_key, "Super"), (alt, "Alt"), (shift, "Shift")]
+        .into_iter()
+        .filter_map(|(held, name)| held.then_some(name))
+        .collect()
 }
 
 /// 将 Win32 虚拟键码映射为与 `hotkey::parse_accelerator` 兼容的键名。
@@ -340,6 +241,75 @@ pub fn key_name(vk: u32) -> Option<String> {
 mod tests {
     use super::*;
     use crate::hotkey::parse_accelerator;
+
+    #[test]
+    fn recording_previews_the_chord_before_releasing_it() {
+        let mut keys = RecordedKeys::new([]);
+        assert_eq!(keys.preview_change(), None);
+        keys.handle(0xA2, true);
+        assert_eq!(keys.preview_change(), Some(HotkeyRecordUpdate::Preview(Some("Ctrl".into()))));
+        keys.handle(0x4B, true);
+        assert_eq!(keys.preview_change(), Some(HotkeyRecordUpdate::Preview(Some("Ctrl+K".into()))));
+        assert!(!keys.finished());
+        assert_eq!(keys.take_result(), None);
+        keys.handle(0x4B, true);
+        assert_eq!(keys.preview_change(), None);
+        keys.handle(0x4B, false);
+        assert_eq!(keys.preview_change(), None);
+        assert!(!keys.finished());
+        keys.handle(0xA2, false);
+        assert!(keys.finished());
+        assert_eq!(keys.take_result(), Some(HotkeyRecordOutcome::Recorded("Ctrl+K".into())));
+    }
+
+    #[test]
+    fn modifier_preview_tracks_both_sides_and_clears_on_release() {
+        let mut keys = RecordedKeys::new([VK_LWIN]);
+        assert_eq!(keys.preview_change(), Some(HotkeyRecordUpdate::Preview(Some("Super".into()))));
+        keys.handle(VK_RWIN, true);
+        assert_eq!(keys.preview_change(), None);
+        assert!(!keys.handle(VK_LWIN, false));
+        assert_eq!(keys.preview_change(), None);
+        keys.handle(VK_RWIN, false);
+        assert_eq!(keys.preview_change(), Some(HotkeyRecordUpdate::Preview(None)));
+        keys.handle(0x4B, true);
+        keys.handle(0x4B, false);
+        assert_eq!(keys.preview_change(), None);
+        assert_eq!(keys.take_result(), None);
+    }
+
+    #[test]
+    fn recording_finishes_only_after_the_whole_chord_is_released() {
+        let mut keys = RecordedKeys::new([]);
+        for (vk, down) in [(0xA2, true), (0xA3, true), (0x4B, true), (0xA2, false),
+            (0xA3, false), (0x4B, true)] {
+            assert!(keys.handle(vk, down));
+            assert!(!keys.finished());
+        }
+        assert!(keys.handle(0x4B, false));
+        assert!(keys.finished());
+        assert!(!keys.handle(0x41, true), "完成后的新输入不应被钩子拦截");
+        assert_eq!(keys.take_result(), Some(HotkeyRecordOutcome::Recorded("Ctrl+K".into())));
+        assert_eq!(keys.take_result(), None);
+    }
+
+    #[test]
+    fn bare_escape_cancels_but_modified_escape_can_be_recorded() {
+        let mut keys = RecordedKeys::new([]);
+        keys.handle(VK_ESCAPE, true);
+        assert!(!keys.finished());
+        keys.handle(VK_ESCAPE, false);
+        assert!(keys.finished());
+        assert_eq!(keys.take_result(), Some(HotkeyRecordOutcome::Cancelled));
+
+        let mut keys = RecordedKeys::new([0xA4]);
+        keys.handle(VK_ESCAPE, true);
+        keys.handle(VK_ESCAPE, false);
+        assert!(!keys.finished());
+        assert!(!keys.handle(0xA4, false), "前一窗口收到过按下，也应收到松开");
+        assert!(keys.finished());
+        assert_eq!(keys.take_result(), Some(HotkeyRecordOutcome::Recorded("Alt+Escape".into())));
+    }
 
     #[test]
     fn recorded_accelerators_roundtrip_through_hotkey_parser() {

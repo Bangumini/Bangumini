@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use bangumini_platform::hotkey::{
     DEFAULT_SHORTCUT, HotkeyEvent, HotkeyManager, is_shortcut_enabled,
     set_fullscreen_suppress_enabled,
 };
-use bangumini_platform::hotkey_recorder;
+use bangumini_platform::hotkey_recorder::{HotkeyRecordEvent, HotkeyRecordOutcome, HotkeyRecordUpdate, HotkeyRecording};
 use bangumini_platform::tray::{TrayController, TrayEvent};
 use bangumini_platform::win32_window::{
     FocusLossAction, WindowVisibilityState, apply_centered_logical_bounds, apply_toolwindow_style,
@@ -29,10 +30,26 @@ use gpui_kit::{
 
 struct ShellGlobals {
     tray: Option<TrayController>,
-    hotkey: Option<HotkeyManager>,
+    hotkey: Option<Rc<HotkeyManager>>,
+    recording: Option<HotkeyRecording>,
 }
 
 impl Global for ShellGlobals {}
+
+impl ShellGlobals {
+    fn is_recording_session(&self, session: u64) -> bool {
+        self.recording.as_ref().is_some_and(|recording| recording.session == session)
+    }
+
+    fn stop_recording(&mut self, session: u64) -> bool {
+        if !self.is_recording_session(session) {
+            return false;
+        }
+        drop(self.recording.take());
+        true
+    }
+}
+
 
 #[cfg(windows)]
 fn show_error_message_box(title: &str, text: &str) {
@@ -104,6 +121,10 @@ fn ensure_tray(
     controller.set_shortcut_checked(is_shortcut_enabled());
     // 即使最后一次检查仍失败，也保留消息窗口，继续接收 TaskbarCreated。
     tray.insert(controller).check_registration()
+}
+
+fn shortcut_unavailable() -> bangumini_core::traits::CoreError {
+    bangumini_core::traits::CoreError::Other("全局快捷键管理器不可用".into())
 }
 
 fn shutdown_tray(cx: &mut gpui_kit::App) {
@@ -220,7 +241,7 @@ fn main() {
             let (hotkey_tx, hotkey_rx) = async_channel::unbounded::<HotkeyEvent>();
             let (shell_tx, shell_rx) = async_channel::unbounded::<ShellAction>();
             let (bridge_tx, bridge_rx) = async_channel::unbounded::<AppSignalBridge>();
-            let (recorder_tx, recorder_rx) = async_channel::unbounded();
+            let (recorder_tx, recorder_rx) = async_channel::unbounded::<HotkeyRecordEvent>();
 
             let hwnd_cell = Arc::new(AtomicIsize::new(0));
             let mut tray = None;
@@ -268,7 +289,7 @@ fn main() {
                             ),
                         );
                     }
-                    Some(manager)
+                    Some(Rc::new(manager))
                 }
                 Err(err) => {
                     bangumini_core::startup_log::append_startup_log(
@@ -281,12 +302,13 @@ fn main() {
                 }
             };
 
-            cx.set_global(ShellGlobals { tray, hotkey });
+            cx.set_global(ShellGlobals { tray, hotkey, recording: None });
 
             let taskbar_fallback = tray_retry.is_some();
             // 退出前取消重试并释放托盘图标。
             cx.on_app_quit(move |cx| {
                 drop(tray_retry.take());
+                drop(cx.global_mut::<ShellGlobals>().recording.take());
                 shutdown_tray(cx);
                 async {}
             })
@@ -367,7 +389,9 @@ fn main() {
                         if window.is_window_active() {
                             let _ = bridge_blur
                                 .try_send(AppSignalBridge::WindowVisibilityChanged(true));
-                        } else if matches!(vis_blur.on_focus_lost(), FocusLossAction::HideNow) {
+                        } else {
+                            let _ = bridge_blur.try_send(AppSignalBridge::WindowDeactivated);
+                            if matches!(vis_blur.on_focus_lost(), FocusLossAction::HideNow) {
                             #[cfg(windows)]
                             {
                                 let raw = hwnd_blur.load(Ordering::SeqCst);
@@ -377,6 +401,7 @@ fn main() {
                             }
                             let _ = bridge_blur
                                 .try_send(AppSignalBridge::WindowVisibilityChanged(false));
+                            }
                         }
                     })
                     .detach();
@@ -402,7 +427,7 @@ fn main() {
             });
 
             cx.spawn(async move |cx| {
-                let Ok((win_handle, _view)) = open_task.await else {
+                let Ok((win_handle, view)) = open_task.await else {
                     eprintln!("[bangumini-app] failed to open main window");
                     let _ = cx.update(|cx| {
                         shutdown_tray(cx);
@@ -473,12 +498,17 @@ fn main() {
                                     if cx.has_global::<ShellGlobals>() {
                                         let globals = cx.global_mut::<ShellGlobals>();
                                         let next = !is_shortcut_enabled();
-                                        let toggled = globals
-                                            .hotkey
-                                            .as_ref()
-                                            .is_some_and(|hotkey| hotkey.set_enabled(next).is_ok());
-                                        if toggled && let Some(tray) = globals.tray.as_ref() {
-                                            tray.set_shortcut_checked(next);
+                                        let result = globals.hotkey.as_ref().ok_or_else(shortcut_unavailable)
+                                            .and_then(|hotkey| hotkey.set_enabled(next));
+                                        match result {
+                                            Ok(()) => {
+                                                if let Some(tray) = globals.tray.as_ref() {
+                                                    tray.set_shortcut_checked(next);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                let _ = tray_bridge.try_send(AppSignalBridge::HotkeyError(error.to_string()));
+                                            }
                                         }
                                     }
                                 });
@@ -512,6 +542,9 @@ fn main() {
                                     cx,
                                 );
                             }
+                            HotkeyEvent::CleanupFailed(error) => {
+                                let _ = hk_bridge.try_send(AppSignalBridge::HotkeyError(error));
+                            }
                             HotkeyEvent::EnabledChanged(enabled) => {
                                 let _ = cx.update(|cx| {
                                     if cx.has_global::<ShellGlobals>()
@@ -532,14 +565,13 @@ fn main() {
                 let rec_bridge = bridge_tx.clone();
                 cx.spawn(async move |cx| {
                     while let Ok(ev) = recorder_rx.recv().await {
-                        let _ = cx.update(|cx| {
-                            if cx.has_global::<ShellGlobals>()
-                                && let Some(hotkey) = cx.global_mut::<ShellGlobals>().hotkey.as_ref()
-                            {
-                                hotkey.restore_after_recording();
-                            }
+                        let current = cx.update(|cx| match &ev.update {
+                            HotkeyRecordUpdate::Preview(_) => cx.global::<ShellGlobals>().is_recording_session(ev.session),
+                            HotkeyRecordUpdate::Finished(_) => cx.global_mut::<ShellGlobals>().stop_recording(ev.session),
                         });
-                        let _ = rec_bridge.try_send(AppSignalBridge::HotkeyRecorded(ev));
+                        if current {
+                            let _ = rec_bridge.try_send(AppSignalBridge::HotkeyRecordingUpdated(ev));
+                        }
                     }
                 })
                 .detach();
@@ -589,33 +621,47 @@ fn main() {
                                     && let Some(hotkey) =
                                         cx.global_mut::<ShellGlobals>().hotkey.as_ref()
                                 {
-                                    let _ = hotkey.register(&acc);
+                                    if let Err(error) = hotkey.register(&acc) {
+                                        let _ = bridge_tx.try_send(AppSignalBridge::HotkeyError(error.to_string()));
+                                    }
                                 }
                             });
                         }
                         ShellAction::SetFullscreenSuppress(enabled) => {
                             set_fullscreen_suppress_enabled(enabled);
                         }
-                        ShellAction::StartHotkeyRecording => {
-                            let tx_rec = recorder_tx.clone();
-                            let _ = cx.update(|cx| {
-                                if cx.has_global::<ShellGlobals>()
-                                    && let Some(hotkey) =
-                                        cx.global_mut::<ShellGlobals>().hotkey.as_ref()
-                                {
-                                    hotkey.unregister_for_recording();
+                        ShellAction::StartHotkeyRecording(session) => {
+                            cx.update(|cx| {
+                                if !view.read(cx).app_state().is_some_and(|state| state.read(cx).is_hotkey_recording_session(session)) {
+                                    return;
+                                }
+                                let globals = cx.global_mut::<ShellGlobals>();
+                                if let Some(previous) = globals.recording.as_ref().map(|recording| recording.session) {
+                                    globals.stop_recording(previous);
+                                }
+                                match HotkeyRecording::start(session, hwnd_cell.load(Ordering::SeqCst), recorder_tx.clone()) {
+                                    Ok(recording) => globals.recording = Some(recording),
+                                    Err(error) => {
+                                        let _ = bridge_tx.try_send(AppSignalBridge::HotkeyRecordingUpdated(HotkeyRecordEvent {
+                                            session,
+                                            update: HotkeyRecordUpdate::Finished(HotkeyRecordOutcome::Failed(error.to_string())),
+                                        }));
+                                    }
                                 }
                             });
-                            let _ = hotkey_recorder::start_with_sender(tx_rec);
                         }
-                        ShellAction::StopHotkeyRecording => {
-                            hotkey_recorder::stop();
-                            let _ = cx.update(|cx| {
-                                if cx.has_global::<ShellGlobals>()
-                                    && let Some(hotkey) =
-                                        cx.global_mut::<ShellGlobals>().hotkey.as_ref()
-                                {
-                                    hotkey.restore_after_recording();
+                        ShellAction::StopHotkeyRecording(session) => {
+                            cx.update(|cx| cx.global_mut::<ShellGlobals>().stop_recording(session));
+                        }
+                        ShellAction::SaveGlobalShortcut { request, accelerator } => {
+                            cx.update(|cx| {
+                                let hotkey = cx.global::<ShellGlobals>().hotkey.clone();
+                                if let Some(state) = view.read(cx).app_state().cloned() {
+                                    state.update(cx, |state, cx| {
+                                        state.complete_shortcut_change(request, accelerator, |acc, save| {
+                                            hotkey.ok_or_else(shortcut_unavailable)?.register_and_save(acc, save)
+                                        }, cx);
+                                    });
                                 }
                             });
                         }
