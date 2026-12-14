@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::app_state::AppState;
-use crate::theme::RaycastTokens;
+use crate::theme::{FILTER_CONTROL_HEIGHT, RaycastTokens};
 
 /// 下拉选项模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +202,7 @@ impl RenderOnce for CustomSelectButton {
             .id(self.id)
             .relative()
             .flex_shrink_0()
-            .h(px(34.0))
+            .h(FILTER_CONTROL_HEIGHT)
             .min_w(px(88.0))
             .items_center()
             .justify_between()

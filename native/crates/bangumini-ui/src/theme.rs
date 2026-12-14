@@ -6,6 +6,8 @@ use gpui_kit::{App, Hsla, Pixels, Rgba, SharedString, px};
 
 pub const WINDOW_WIDTH: Pixels = px(960.0);
 pub const WINDOW_HEIGHT: Pixels = px(640.0);
+pub(crate) const FILTER_CONTROL_HEIGHT: Pixels = px(34.0);
+
 pub const SIDEBAR_EXPANDED_WIDTH: Pixels = px(196.0);
 pub const SIDEBAR_COLLAPSED_WIDTH: Pixels = px(60.0);
 

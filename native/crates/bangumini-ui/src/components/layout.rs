@@ -2,7 +2,7 @@
 //!
 //! 包含：
 //! - 可折叠侧边栏（`196px` 展开 / `60px` 折叠，持久化至 `NativeConfig.ui.sidebar_collapsed`）；
-//! - 顶栏窗口拖拽（`start_window_move` + `set_dragging` 防止失焦隐藏）、路由感知搜索/筛选 `Input`（IME 就绪 + 清除按钮 + `Ctrl+K`/`/` 聚焦）、`CustomSelect` 触发器、`FetchIndicator`；
+//! - 临时置顶时通过原生拖拽区移动窗口、路由感知搜索/筛选 `Input`（IME 就绪 + 清除按钮 + `Ctrl+K`/`/` 聚焦）、`CustomSelect` 触发器、`FetchIndicator`；
 //! - `FilterPalette` 浮层（按当前路由提供筛选选项与键盘导航）；
 //! - 底部加载 shimmer 进度条与动态快捷键提示栏。
 
@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -17,7 +18,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, label::Label, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
     MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div, img, px,
+    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, WindowControlArea, div, img, px,
     transparent_black,
 };
 
@@ -26,7 +27,8 @@ use crate::components::CustomSelectButton;
 use crate::components::fetch_indicator::{FetchIndicatorView, FetchingBar};
 use crate::image_cache::decode_render_image;
 use crate::theme::{
-    RADIUS_CARD, RADIUS_ROW, RaycastTokens, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    FILTER_CONTROL_HEIGHT, RADIUS_CARD, RADIUS_ROW, RaycastTokens, SIDEBAR_COLLAPSED_WIDTH,
+    SIDEBAR_EXPANDED_WIDTH,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../../src-tauri/icons/128x128.png");
@@ -328,6 +330,9 @@ impl LayoutView {
             .gap_2p5()
             .flex_shrink_0()
             .items_center()
+            .when(state.is_pinned(), |row| {
+                row.window_control_area(WindowControlArea::Drag)
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 app_for_drag.read(cx).set_dragging(true);
                 window.start_window_move();
@@ -555,20 +560,25 @@ impl LayoutView {
             let input_wrap = div()
                 .id("layout-search-input-wrap")
                 .flex_1()
+                .flex_basis(px(448.0))
                 .min_w_0()
                 .max_w(px(448.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
-                    Input::new(&self.search_input)
-                        .id("layout-search-input")
-                        .small()
-                        .cleanable(true)
-                        .prefix(search_prefix)
-                        .bg(RaycastTokens::elevated())
-                        .border_color(RaycastTokens::line())
-                        .rounded_md(),
+                    // Input 自带的 h() 只影响多行编辑器；这里覆盖单行输入框外框样式。
+                    Styled::h(
+                        Input::new(&self.search_input)
+                            .id("layout-search-input")
+                            .small()
+                            .cleanable(true)
+                            .prefix(search_prefix)
+                            .bg(RaycastTokens::elevated())
+                            .border_color(RaycastTokens::line())
+                            .rounded_md(),
+                        FILTER_CONTROL_HEIGHT,
+                    ),
                 );
 
             let filter_label = route_filter_button_label(state);
@@ -583,16 +593,26 @@ impl LayoutView {
             header = header.child(input_wrap).child(select_btn);
         }
 
+        let fetch_area = h_flex()
+            .min_w_0()
+            .max_w(px(220.0))
+            .flex_shrink_0()
+            .items_center()
+            .overflow_hidden()
+            .child(self.fetch_indicator.clone());
+        // 置顶只切换拖拽命中区，不改变布局；右侧保留图钉按钮的空间。
         header = header.child(
             h_flex()
-                .ml_auto()
-                .mr(px(40.0))
-                .min_w_0()
-                .max_w(px(220.0))
+                .flex_auto()
                 .flex_shrink_0()
+                .h_full()
+                .mr(px(40.0))
                 .items_center()
-                .overflow_hidden()
-                .child(self.fetch_indicator.clone()),
+                .justify_end()
+                .when(state.is_pinned(), |area| {
+                    area.window_control_area(WindowControlArea::Drag)
+                })
+                .child(fetch_area),
         );
 
         header.into_any_element()

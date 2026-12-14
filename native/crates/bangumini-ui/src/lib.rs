@@ -169,6 +169,7 @@ impl BanguminiRootView {
                 ready.focus_handle.focus(window, cx);
             }
             ready.last_route = next_route;
+            ready.restore_search_focus(window, cx);
             ready.sync_shell_shortcuts(cx);
             cx.notify();
         })
@@ -222,24 +223,37 @@ impl BanguminiRootView {
             layout_capture_handle,
             layout_shortcut_handle,
         };
-        let layout_for_focus = ready.layout.clone();
-        let state_for_focus = ready.app_state.clone();
-        cx.observe_window_activation(window, move |_, window, cx| {
-            if window.is_window_active() {
-                let s = state_for_focus.read(cx);
-                let in_main = s.is_authenticated()
-                    && !s.is_bootstrap_blocked()
-                    && !s.is_proxy_modal_open()
-                    && !matches!(s.route(), Route::Login | Route::SubjectDetail(_) | Route::Settings);
-                if in_main {
-                    layout_for_focus.update(cx, |l, cx| l.focus_search_input(window, cx));
-                }
+        // 点击非输入控件会将焦点交给根节点；把根节点当作顶栏输入框的默认入口。
+        cx.on_focus(&ready.focus_handle, window, Self::restore_search_focus)
+            .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            if matches!(&this.inner, RootViewInner::Ready(_)) {
+                let lost_focus = window.focused(cx);
+                let root = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = root.update(cx, |this, cx| {
+                        if let RootViewInner::Ready(ready) = &this.inner
+                            && window.focused(cx) == lost_focus
+                            && ready.allows_default_search_focus(window, cx)
+                        {
+                            ready.focus_search_input(window, cx);
+                        }
+                    });
+                });
             }
         })
         .detach();
+        cx.observe_window_activation(window, Self::restore_search_focus)
+            .detach();
         ready.sync_shell_shortcuts(cx);
         Self {
             inner: RootViewInner::Ready(Box::new(ready)),
+        }
+    }
+
+    fn restore_search_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let RootViewInner::Ready(ready) = &self.inner {
+            ready.restore_search_focus(window, cx);
         }
     }
 
@@ -252,6 +266,33 @@ impl BanguminiRootView {
 }
 
 impl ReadyRootView {
+    fn allows_default_search_focus(&self, window: &Window, cx: &App) -> bool {
+        let state = self.app_state.read(cx);
+        window.is_window_active()
+            && state.is_authenticated()
+            && !state.auth_loading()
+            && !state.is_bootstrap_blocked()
+            && !state.is_proxy_modal_open()
+            && !state.is_filter_palette_open()
+            && !state.is_sync_queue_expanded()
+            && !bangumini_platform::hotkey_recorder::is_recording()
+            && gpui_kit::base::active_focus_trap(window, cx).is_none()
+            && matches!(state.route(), Route::Collections | Route::Calendar | Route::NextSeason | Route::Search)
+    }
+
+    fn restore_search_focus(&self, window: &mut Window, cx: &mut App) {
+        if (self.focus_handle.is_focused(window) || window.focused(cx).is_none())
+            && self.allows_default_search_focus(window, cx)
+        {
+            self.focus_search_input(window, cx);
+        }
+    }
+
+    fn focus_search_input(&self, window: &mut Window, cx: &mut App) {
+        let handle = self.layout.read(cx).search_input().focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
     /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列/代理弹窗 `Esc`、`20` 全局导航/筛选调色板/隐藏）。
     fn sync_shell_shortcuts(&mut self, cx: &App) {
         let state_ref = self.app_state.read(cx);

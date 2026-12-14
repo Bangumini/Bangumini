@@ -1995,6 +1995,7 @@ impl Render for SubjectDetailPage {
             })
             .unwrap_or_else(|| "条目详情".to_string());
 
+        let pinned = self.app_state.read(cx).is_pinned();
         let app_for_back = self.app_state.clone();
         let header = h_flex()
             .h(px(48.0))
@@ -2035,13 +2036,25 @@ impl Render for SubjectDetailPage {
                     ),
             )
             .child(
-                div().flex_1().min_w_0().pr(px(40.0)).overflow_hidden().child(
-                    Label::new(header_title.clone())
-                        .text_xs()
-                        .font_medium()
-                        .text_color(RaycastTokens::fg())
-                        .truncate(),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mr(px(40.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .when(pinned, |title| {
+                        title.window_control_area(gpui_kit::WindowControlArea::Drag)
+                    })
+                    .child(
+                        Label::new(header_title.clone())
+                            .w_full()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(RaycastTokens::fg())
+                            .truncate(),
+                    ),
             );
 
         // ---- Left scrollable column ----
