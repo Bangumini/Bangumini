@@ -1,5 +1,6 @@
 //! Raycast 风格暗色设计 Token（1:1 对齐 `src/index.css`）与 `gpui_component::Theme` 初始化。
 
+use bangumini_core::models::DEFAULT_UI_FONT_SIZE_PX;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, Rgba, SharedString, px};
 
@@ -137,14 +138,25 @@ impl RaycastTokens {
     }
 }
 
+fn set_theme_font_sizes(theme: &mut Theme, font_size_px: u8) {
+    let size = f32::from(font_size_px);
+    theme.font_size = px(size);
+    theme.mono_font_size = px(size - 1.0);
+}
+
+pub(crate) fn apply_ui_font_size(font_size_px: u8, cx: &mut App) {
+    if Theme::global(cx).font_size != px(f32::from(font_size_px)) {
+        Theme::update(cx, |theme| set_theme_font_sizes(theme, font_size_px));
+    }
+}
+
 /// 初始化 `gpui_component::Theme` 并注入 Bangumini Raycast 暗色设计 Token。
 pub fn init_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         theme.font_family = SharedString::from("Microsoft YaHei UI");
-        theme.font_size = px(14.0);
         theme.mono_font_family = SharedString::from("Consolas");
-        theme.mono_font_size = px(13.0);
+        set_theme_font_sizes(theme, DEFAULT_UI_FONT_SIZE_PX);
         theme.radius = RADIUS_ROW;
         theme.radius_lg = RADIUS_CARD;
         theme.window_radius = px(0.0);

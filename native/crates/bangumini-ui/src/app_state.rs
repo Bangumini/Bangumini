@@ -37,9 +37,10 @@ use bangumini_core::config::{
 use bangumini_core::domain::airing_offset::AiringOffsets;
 use bangumini_core::models::{
     AiringCacheRecord, CalendarItem, CollectionType, CompleteProgressTaskPayload,
-    DEFAULT_SHORTCUT_ACCELERATOR, Episode, EpisodeScheduleCache, NativeConfig, OffsetSyncConfig,
-    OffsetSyncPhase, OffsetSyncStatus, PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload,
-    SetProgressTaskPayload, Subject, UserCollection,
+    DEFAULT_SHORTCUT_ACCELERATOR, Episode, EpisodeScheduleCache, MAX_UI_FONT_SIZE_PX,
+    MIN_UI_FONT_SIZE_PX, NativeConfig, OffsetSyncConfig, OffsetSyncPhase, OffsetSyncStatus,
+    PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload, SetProgressTaskPayload, Subject,
+    UserCollection,
 };
 use bangumini_core::offset_sync::{
     AiringOffsetAccountStore, ConflictChoice, HttpOffsetSyncStorageFactory, OffsetSyncConfigStore,
@@ -549,6 +550,7 @@ impl AppState {
 
         let initial_config =
             load_native_config_or_default(&paths.config_path).unwrap_or_default();
+        crate::theme::apply_ui_font_size(initial_config.ui.font_size_px, cx);
         let proxy_holder = Arc::new(ProxyHolder::new(Some(initial_config.proxy.clone())));
         set_fullscreen_suppress_enabled(initial_config.shortcut.fullscreen_suppress);
 
@@ -999,6 +1001,7 @@ impl AppState {
                     this.last_migration_error = None;
                 }
                 this.config = cfg.clone();
+                crate::theme::apply_ui_font_size(cfg.ui.font_size_px, cx);
 
                 // 若配置了非默认快捷键，通知平台层重挂
                 if cfg.shortcut.accelerator != DEFAULT_SHORTCUT_ACCELERATOR {
@@ -1332,6 +1335,22 @@ impl AppState {
         Ok(())
     }
 
+    pub fn set_ui_font_size(&mut self, size: u8, cx: &mut Context<Self>) -> CoreResult<()> {
+        if !(MIN_UI_FONT_SIZE_PX..=MAX_UI_FONT_SIZE_PX).contains(&size) {
+            return Err(CoreError::Validation("界面字号超出可调范围".to_string()));
+        }
+        if self.config.ui.font_size_px == size {
+            return Ok(());
+        }
+        let mut next = self.config.clone();
+        next.ui.font_size_px = size;
+        save_native_config(&self.paths.config_path, &next)?;
+        self.config = next;
+        crate::theme::apply_ui_font_size(size, cx);
+        cx.notify();
+        Ok(())
+    }
+
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         let _ = self.update_config(|cfg| cfg.ui.sidebar_collapsed = collapsed);
         cx.notify();
@@ -1395,7 +1414,21 @@ impl AppState {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if let Ok(out) = outcome {
-                    this.config = out.config().clone();
+                    let mut config = out.config().clone();
+                    // 导入在后台运行，不能覆盖期间保存的原生字号。
+                    if config.ui.font_size_px != this.config.ui.font_size_px {
+                        config.ui.font_size_px = this.config.ui.font_size_px;
+                        if matches!(
+                            &out,
+                            WebView2MigrationOutcome::Migrated { .. }
+                                | WebView2MigrationOutcome::FreshInstall(_)
+                        )
+                            && save_native_config(&this.paths.config_path, &config).is_err()
+                        {
+                            this.notifier.show_toast(ToastRequest::error("导入后未能保存界面字号"));
+                        }
+                    }
+                    this.config = config;
                     this.proxy_holder.set(Some(this.config.proxy.clone()));
                     set_fullscreen_suppress_enabled(this.config.shortcut.fullscreen_suppress);
                     match out {

@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use url::Url;
 
 pub const MAX_COVER_BYTES: usize = 20 * 1024 * 1024;
+const COVER_RETRY_MS: i64 = 30_000;
 const COVER_USER_AGENT: &str = "Bangumini/1.0";
 
 /// 进程内封面状态。
@@ -156,13 +157,13 @@ impl CoverImageCache {
         {
             return CoverState::Ready(img);
         }
-        if self
-            .failed_urls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(remote_url)
-        {
-            return CoverState::Failed;
+        // 短暂抑制失败请求，冷却后允许下次渲染重新调度。
+        let mut failed = self.failed_urls.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&since) = failed.get(remote_url) {
+            if (0..COVER_RETRY_MS).contains(&current_time_ms().saturating_sub(since)) {
+                return CoverState::Failed;
+            }
+            failed.remove(remote_url);
         }
         CoverState::Loading
     }
@@ -266,23 +267,14 @@ impl CoverImageCache {
                     .map(|rec| PathBuf::from(rec.local_path))
             });
 
-        if let Some(local_path) = cached_path {
-            if let Ok(bytes) = tokio::fs::read(&local_path).await
-                && bytes.len() <= MAX_COVER_BYTES
-            {
-                let bytes_clone = bytes;
-                let decoded = tokio::task::spawn_blocking(move || decode_render_image(&bytes_clone))
-                    .await
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
-                if let Ok(img) = decoded {
-                    self.memory_paths
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(remote_url.to_string(), local_path);
-                    return Ok(img);
-                }
+        if let Some(path) = &cached_path {
+            if let Some(image) = read_local_cover(path).await {
+                self.memory_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(remote_url.to_string(), path.clone());
+                return Ok(image);
             }
-            // 本地文件缺失或损坏，清理失效数据库记录并重新下载
             self.memory_paths
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -290,11 +282,25 @@ impl CoverImageCache {
             let _ = self.db.delete_cached_image(remote_url);
         }
 
+        // Tauri 与原生版共用 URL 哈希命名；索引丢失或迁移后路径失效时先恢复本地文件。
+        // 文件扩展名由响应类型决定，不一定与 URL 一致。
+        let stem = format!("{:016x}", hash_url(remote_url));
+        for ext in ["jpg", "png", "webp", "gif", "bmp", "jpeg", "img"] {
+            let path = self.covers_dir.join(format!("{stem}.{ext}"));
+            if cached_path.as_ref() == Some(&path) {
+                continue;
+            }
+            if let Some(image) = read_local_cover(&path).await {
+                self.remember_path(remote_url, path);
+                return Ok(image);
+            }
+        }
+
         // 2. 下载到 %LOCALAPPDATA%\com.bangumini.app\covers\{hash:016x}.{ext}
-        tokio::fs::create_dir_all(&self.covers_dir).await?;
         let client = self.proxy_holder.client()?;
         let response = client
             .get(parsed)
+            .timeout(std::time::Duration::from_secs(15))
             .header("User-Agent", COVER_USER_AGENT)
             .send()
             .await
@@ -334,9 +340,7 @@ impl CoverImageCache {
             .map(str::to_string)
             .or_else(|| extension_from_url(remote_url))
             .unwrap_or_else(|| "img".to_string());
-        let local_path = self
-            .covers_dir
-            .join(format!("{:016x}.{ext}", hash_url(remote_url)));
+        let local_path = self.covers_dir.join(format!("{stem}.{ext}"));
 
         let bytes_vec = bytes.to_vec();
         let decode_bytes = bytes_vec.clone();
@@ -344,7 +348,16 @@ impl CoverImageCache {
             .await
             .map_err(|e| CoreError::Other(e.to_string()))??;
 
-        tokio::fs::write(&local_path, &bytes_vec).await?;
+        // 持久化失败时仍把已解码的图片交给当前窗口。
+        if tokio::fs::create_dir_all(&self.covers_dir).await.is_ok()
+            && tokio::fs::write(&local_path, &bytes_vec).await.is_ok()
+        {
+            self.remember_path(remote_url, local_path);
+        }
+        Ok(rendered)
+    }
+
+    fn remember_path(&self, remote_url: &str, local_path: PathBuf) {
         let local_path_str = local_path.to_string_lossy().into_owned();
         let _ = self.db.write_cached_image(&CachedImageRecord {
             remote_url: remote_url.to_string(),
@@ -356,8 +369,6 @@ impl CoverImageCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(remote_url.to_string(), local_path);
-
-        Ok(rendered)
     }
 
     pub fn clear_memory_cache(&self) {
@@ -402,6 +413,18 @@ impl CoverImageCache {
             .unwrap_or_else(|e| e.into_inner())
             .insert(remote_url.to_string(), current_time_ms());
     }
+}
+
+async fn read_local_cover(path: &Path) -> Option<Arc<RenderImage>> {
+    let file = tokio::fs::metadata(path).await.ok()?;
+    if !file.is_file() || file.len() > MAX_COVER_BYTES as u64 {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    tokio::task::spawn_blocking(move || decode_render_image(&bytes))
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn wait_in_flight(
@@ -467,6 +490,49 @@ mod tests {
         let bytes = render.as_bytes(0).unwrap();
         // RGBA [0x12, 0x34, 0x56, 0xff] -> BGRA [0x56, 0x34, 0x12, 0xff]
         assert_eq!(bytes, &[0x56, 0x34, 0x12, 0xff]);
+    }
+
+    #[tokio::test]
+    async fn offline_cover_recovers_missing_index_and_retries_after_failure() {
+        let dir = TempDir::new("offline");
+        let db = SqliteCache::open_in_memory().unwrap();
+        let cache = CoverImageCache::new(dir.0.clone(), db.clone(), Arc::default());
+        let url = "http://127.0.0.1:0/cover.jpg";
+        let path = dir.0.join(format!("{:016x}.png", hash_url(url)));
+        std::fs::write(&path, make_1x1_png()).unwrap();
+
+        cache.load_or_fetch(url).await.expect("use existing cover offline");
+        assert!(matches!(cache.get_cached(url), CoverState::Ready(_)));
+        let record = db.read_cached_image(url).unwrap().unwrap();
+        assert_eq!(Path::new(&record.local_path), path);
+
+        cache.mark_failed_for_test(url);
+        assert!(matches!(cache.get_cached(url), CoverState::Failed));
+        cache.failed_urls.lock().unwrap().insert(url.into(), 0);
+        assert!(matches!(cache.get_cached(url), CoverState::Loading));
+    }
+
+    #[tokio::test]
+    async fn offline_cover_survives_access_time_write_failure() {
+        let dir = TempDir::new("read-only");
+        let db = SqliteCache::open_in_memory().unwrap();
+        let cache = CoverImageCache::new(dir.0.clone(), db.clone(), Arc::default());
+        let url = "http://127.0.0.1:0/cover.jpg";
+        let path = dir.0.join("existing.jpg");
+        std::fs::write(&path, make_1x1_png()).unwrap();
+        db.write_cached_image(&CachedImageRecord {
+            remote_url: url.into(),
+            local_path: path.to_string_lossy().into_owned(),
+            updated_at: current_time_ms(),
+        })
+        .unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch("PRAGMA query_only = ON").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        cache.load_or_fetch(url).await.expect("read-only cache hit");
+        assert!(matches!(cache.get_cached(url), CoverState::Ready(_)));
     }
 
     #[tokio::test]

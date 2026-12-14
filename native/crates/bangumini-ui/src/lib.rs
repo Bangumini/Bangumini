@@ -11,12 +11,15 @@ use std::rc::Rc;
 
 use async_channel::{Receiver, Sender};
 use bangumini_platform::win32_window::WindowVisibilityState;
+extern crate gpui_kit as gpui;
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
 use gpui_kit::component::label::Label;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement,
-    InteractiveElement, KeyDownEvent, ParentElement, Render, Styled, Window, div,
+    InteractiveElement, KeyBinding, KeyDownEvent, ParentElement, Render, Styled, Window, div,
 };
 
 use crate::app_state::{AppSignalBridge, AppState, Route, ShellAction};
@@ -35,9 +38,18 @@ use crate::pages::{
 };
 use crate::theme::{RaycastTokens, init_theme};
 
+gpui::actions!(bangumini, [ToggleSidebar]);
+
+const SHELL_KEY_CONTEXT: &str = "BanguminiShell";
+
+fn sidebar_tab_binding() -> KeyBinding {
+    KeyBinding::new("tab", ToggleSidebar, Some(SHELL_KEY_CONTEXT))
+}
+
 /// 初始化 `bangumini-ui`（注册 `gpui-kit` 组件基础设施并载入 Raycast 暗色主题）。
 pub fn init_ui(cx: &mut App) {
     gpui_kit::init(cx);
+    cx.bind_keys([sidebar_tab_binding()]);
     init_theme(cx);
 }
 
@@ -240,7 +252,7 @@ impl BanguminiRootView {
 }
 
 impl ReadyRootView {
-    /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列/代理弹窗 `Esc`、`20` 全局导航/筛选调色板/隐藏/折叠）。
+    /// 同步根壳层快捷键（`1000` 遮罩屏障、`30` 同步队列/代理弹窗 `Esc`、`20` 全局导航/筛选调色板/隐藏）。
     fn sync_shell_shortcuts(&mut self, cx: &App) {
         let state_ref = self.app_state.read(cx);
         let blocked = state_ref.is_bootstrap_blocked();
@@ -371,10 +383,9 @@ impl ReadyRootView {
             },
         );
 
-        // 4. Priority 20 (Bubble): Layout 全局 Esc / Tab / Ctrl+P / FilterPalette / Ctrl+K / `/` / Search Enter
+        // 4. Priority 20 (Bubble): Layout 全局 Esc / Ctrl+P / FilterPalette / Ctrl+K / `/` / Search Enter
         let state_for_esc = self.app_state.clone();
         let layout_for_esc = self.layout.clone();
-        let state_for_tab = self.app_state.clone();
         let state_for_palette_toggle = self.app_state.clone();
         let layout_for_palette_toggle = self.layout.clone();
         let state_for_palette_down = self.app_state.clone();
@@ -467,12 +478,6 @@ impl ReadyRootView {
 
         layout_bindings.extend([
             GpuiShortcutBinding::new(
-                ShortcutSpec::key("Tab").with_mod(false).with_alt(false),
-                Rc::new(move |_, _, cx| {
-                    state_for_tab.update(cx, |s, cx| s.toggle_sidebar(cx));
-                }),
-            ),
-            GpuiShortcutBinding::new(
                 ShortcutSpec::key("k").with_mod(true).stop_propagation(true),
                 Rc::new(move |_, window, cx| {
                     layout_for_ctrl_k.update(cx, |l, cx| l.focus_search_input(window, cx));
@@ -516,6 +521,32 @@ impl ReadyRootView {
                 priority: PRIORITY_LAYOUT,
             },
         );
+    }
+
+    fn handle_sidebar_tab(&self, window: &mut Window, cx: &mut App) {
+        let state = self.app_state.read(cx);
+        if bangumini_platform::hotkey_recorder::is_recording()
+            || state.is_proxy_modal_open()
+            || state.is_select_focused(window, cx)
+            || gpui_kit::base::active_focus_trap(window, cx).is_some()
+        {
+            cx.propagate();
+            return;
+        }
+        if state.is_bootstrap_blocked() || state.is_filter_palette_open() {
+            return;
+        }
+        // 顶栏是主壳层的一部分，其他编辑控件与输入法合成仍走默认分发。
+        if let Some(input) = window.focused_input(cx) {
+            let search = self.layout.read(cx).search_input();
+            if !matches!(input, AnyInputState::Input(input)
+                if &input == search && !input.read(cx).is_composing())
+            {
+                cx.propagate();
+                return;
+            }
+        }
+        self.app_state.update(cx, |s, cx| s.toggle_sidebar(cx));
     }
 
     fn dispatch_key_phase(
@@ -629,6 +660,9 @@ impl Render for BanguminiRootView {
                     )
                 };
 
+                let in_main_layout = !auth_loading
+                    && authenticated
+                    && !matches!(route, Route::Login | Route::SubjectDetail(_));
                 let content: AnyElement = if auth_loading {
                     div()
                         .size_full()
@@ -694,6 +728,15 @@ impl Render for BanguminiRootView {
                     .border_1()
                     .border_color(RaycastTokens::line())
                     .text_color(RaycastTokens::fg())
+                    .when(in_main_layout, |root| {
+                        root.key_context(SHELL_KEY_CONTEXT).on_action(cx.listener(
+                            |this, _: &ToggleSidebar, window, cx| {
+                                if let RootViewInner::Ready(ready) = &this.inner {
+                                    ready.handle_sidebar_tab(window, cx);
+                                }
+                            },
+                        ))
+                    })
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if let RootViewInner::Ready(ready) = &this.inner {
                             ready.dispatch_key_phase(event, KeyPhase::Capture, window, cx);
@@ -713,6 +756,34 @@ impl Render for BanguminiRootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    gpui::actions!(bangumini_test, [FocusNext, FocusPrevious]);
+
+    #[test]
+    fn shell_tab_precedes_focus_traversal_without_claiming_shift_tab() {
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("tab", FocusNext, Some("Root")),
+            KeyBinding::new("shift-tab", FocusPrevious, Some("Root")),
+            sidebar_tab_binding(),
+        ]);
+        let root = KeyContext::parse("Root").unwrap();
+        let shell = KeyContext::parse(SHELL_KEY_CONTEXT).unwrap();
+        let top_input = KeyContext::parse("Input").unwrap();
+        let tab = Keystroke::parse("tab").unwrap();
+        let shift_tab = Keystroke::parse("shift-tab").unwrap();
+        let contexts = [root.clone(), shell, top_input];
+        let (bindings, _) = keymap.bindings_for_input(std::slice::from_ref(&tab), &contexts);
+        assert!(bindings[0].action().as_any().is::<ToggleSidebar>());
+        assert!(bindings[1].action().as_any().is::<FocusNext>());
+        let (bindings, _) = keymap.bindings_for_input(&[shift_tab], &contexts);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action().as_any().is::<FocusPrevious>());
+        let (bindings, _) = keymap.bindings_for_input(&[tab], &[root]);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action().as_any().is::<FocusNext>());
+    }
 
     #[test]
     fn route_focus_resets_when_entering_unmounted_input_routes_or_switching_detail() {

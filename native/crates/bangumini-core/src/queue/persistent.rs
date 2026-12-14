@@ -127,8 +127,9 @@ pub fn upsert_persistent_collection_task_at<T: Serialize>(
     let payload_json = serde_json::to_string(payload)
         .map_err(|e| CoreError::Storage(format!("serialize task payload failed: {e}")))?;
     db.with_connection(|conn| {
-        conn.execute(
-            "INSERT INTO collection_task_queue
+        db.execute_queue_write(conn, |conn| {
+            conn.execute(
+                "INSERT INTO collection_task_queue
                (id, kind, payload_json, status, attempt_count, last_error, run_after, created_at, updated_at)
              VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, ?4, ?4)
              ON CONFLICT(id) DO UPDATE SET
@@ -139,9 +140,9 @@ pub fn upsert_persistent_collection_task_at<T: Serialize>(
                last_error = NULL,
                run_after = excluded.run_after,
                updated_at = excluded.updated_at",
-            params![id, kind.as_str(), payload_json, now_ms],
-        )
-        .map_err(map_sqlite_err)?;
+                params![id, kind.as_str(), payload_json, now_ms],
+            )
+        })?;
         Ok(query_raw_task_by_id(conn, id)?.and_then(RawPersistentCollectionTask::into_typed))
     })
 }

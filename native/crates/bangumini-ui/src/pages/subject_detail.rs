@@ -56,6 +56,8 @@ const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" view
 
 /// 详情页缓存最大新鲜度（24 小时）。
 pub const DETAIL_CACHE_MAX_AGE_MS: i64 = 1000 * 60 * 60 * 24;
+// 只读尚未清理的快照；不延长新鲜期，也不把回退值当作网络确认结果。
+const SNAPSHOT_MAX_AGE_MS: i64 = i64::MAX;
 const SUMMARY_ORIGINAL_MARKER: &str = "[简介原文]";
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -101,6 +103,9 @@ pub trait SubjectDetailDeps: Send + Sync {
 
     fn read_subject_within(&self, subject_id: u64, max_age_ms: i64) -> CoreResult<Option<Subject>>;
     fn read_subject(&self, subject_id: u64) -> CoreResult<Option<Subject>>;
+    fn read_subject_preview(&self, _subject_id: u64) -> Option<Subject> {
+        None
+    }
 
     fn read_collection_within(
         &self,
@@ -167,16 +172,25 @@ pub trait SubjectDetailDeps: Send + Sync {
 struct BangumiDetailDeps {
     db: SqliteCache,
     client: Arc<BangumiClient>,
+    preview: Option<Subject>,
     live_collection: Arc<StdMutex<(u64, LiveCollectionEntry)>>,
 }
 
 impl SubjectDetailDeps for BangumiDetailDeps {
     fn read_subject_within(&self, subject_id: u64, max_age_ms: i64) -> CoreResult<Option<Subject>> {
-        self.db.read_cached_subject_deep_within(subject_id, max_age_ms)
+        self.db.read_cached_subject_within(subject_id, max_age_ms)
     }
 
     fn read_subject(&self, subject_id: u64) -> CoreResult<Option<Subject>> {
-        self.db.read_cached_subject_deep(subject_id)
+        self.db
+            .read_cached_subject_within(subject_id, SNAPSHOT_MAX_AGE_MS)
+    }
+
+    fn read_subject_preview(&self, subject_id: u64) -> Option<Subject> {
+        // 只有主条目连预览也缺失时才深查通用缓存，关联音乐不逐个扫描整库。
+        self.preview.clone().or_else(|| {
+            self.db.read_cached_subject_deep(subject_id).ok().flatten()
+        })
     }
 
     fn read_collection_within(
@@ -190,7 +204,8 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn read_collection(&self, username: &str, subject_id: u64) -> CoreResult<Option<UserCollection>> {
-        self.db.read_cached_collection(username, subject_id)
+        self.db
+            .read_cached_collection_within(username, subject_id, SNAPSHOT_MAX_AGE_MS)
     }
 
     fn read_episodes_within(
@@ -202,7 +217,8 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn read_episodes(&self, subject_id: u64) -> CoreResult<Option<PagedResponse<Episode>>> {
-        self.db.read_cached_episodes(subject_id)
+        self.db
+            .read_cached_episodes_within(subject_id, SNAPSHOT_MAX_AGE_MS)
     }
 
     fn read_persons_within(
@@ -214,7 +230,8 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn read_persons(&self, subject_id: u64) -> CoreResult<Option<Vec<RelatedPerson>>> {
-        self.db.read_cached_persons(subject_id)
+        self.db
+            .read_cached_persons_within(subject_id, SNAPSHOT_MAX_AGE_MS)
     }
 
     fn read_characters_within(
@@ -226,7 +243,8 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn read_characters(&self, subject_id: u64) -> CoreResult<Option<Vec<RelatedCharacter>>> {
-        self.db.read_cached_characters(subject_id)
+        self.db
+            .read_cached_characters_within(subject_id, SNAPSHOT_MAX_AGE_MS)
     }
 
     fn read_relations_within(
@@ -238,7 +256,8 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn read_relations(&self, subject_id: u64) -> CoreResult<Option<Vec<SubjectRelation>>> {
-        self.db.read_cached_relations(subject_id)
+        self.db
+            .read_cached_relations_within(subject_id, SNAPSHOT_MAX_AGE_MS)
     }
 
     fn read_pending_patch(&self, subject_id: u64, username: &str) -> Option<CollectionPatch> {
@@ -403,28 +422,30 @@ struct LocalSlot<T> {
     needs_refresh: bool,
 }
 
-fn resolve_local_slot<T: Clone>(
+fn resolve_local_slot<T>(
     now_ms: i64,
     memory: Option<(T, i64)>,
-    fresh: CoreResult<Option<T>>,
-    stale: CoreResult<Option<T>>,
+    fresh: impl FnOnce() -> CoreResult<Option<T>>,
+    stale: impl FnOnce() -> CoreResult<Option<T>>,
 ) -> LocalSlot<T> {
-    let fresh_val = fresh.ok().flatten();
-    let disk = fresh_val.clone().or_else(|| stale.ok().flatten());
-    match memory {
-        Some((mem_val, mem_ts)) => LocalSlot {
-            value: Some(mem_val),
-            updated_at: mem_ts,
-            needs_refresh: now_ms - mem_ts >= DETAIL_CACHE_MAX_AGE_MS,
-        },
-        None => {
-            let updated_at = if fresh_val.is_some() { now_ms } else { 0 };
-            LocalSlot {
-                value: disk,
-                updated_at,
-                needs_refresh: now_ms - updated_at >= DETAIL_CACHE_MAX_AGE_MS,
-            }
-        }
+    if let Some((value, updated_at)) = memory {
+        return LocalSlot {
+            value: Some(value),
+            updated_at,
+            needs_refresh: now_ms - updated_at >= DETAIL_CACHE_MAX_AGE_MS,
+        };
+    }
+    if let Ok(Some(value)) = fresh() {
+        return LocalSlot {
+            value: Some(value),
+            updated_at: now_ms,
+            needs_refresh: false,
+        };
+    }
+    LocalSlot {
+        value: stale().ok().flatten(),
+        updated_at: 0,
+        needs_refresh: true,
     }
 }
 
@@ -441,8 +462,8 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
     let subject_slot = resolve_local_slot(
         now,
         live_mem_subject,
-        deps.read_subject_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
-        deps.read_subject(subject_id),
+        || deps.read_subject_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
+        || deps.read_subject(subject_id),
     );
     let collection_slot = match username.as_deref() {
         Some(uname) => {
@@ -452,8 +473,8 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
             resolve_local_slot(
                 now,
                 mem,
-                deps.read_collection_within(uname, subject_id, DETAIL_CACHE_MAX_AGE_MS),
-                deps.read_collection(uname, subject_id),
+                || deps.read_collection_within(uname, subject_id, DETAIL_CACHE_MAX_AGE_MS),
+                || deps.read_collection(uname, subject_id),
             )
         }
         None => LocalSlot {
@@ -465,30 +486,36 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
     let episodes_slot = resolve_local_slot(
         now,
         None,
-        deps.read_episodes_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
-        deps.read_episodes(subject_id),
+        || deps.read_episodes_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
+        || deps.read_episodes(subject_id),
     );
     let persons_slot = resolve_local_slot(
         now,
         None,
-        deps.read_persons_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
-        deps.read_persons(subject_id),
+        || deps.read_persons_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
+        || deps.read_persons(subject_id),
     );
     let characters_slot = resolve_local_slot(
         now,
         None,
-        deps.read_characters_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
-        deps.read_characters(subject_id),
+        || deps.read_characters_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
+        || deps.read_characters(subject_id),
     );
     let relations_slot = resolve_local_slot(
         now,
         None,
-        deps.read_relations_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
-        deps.read_relations(subject_id),
+        || deps.read_relations_within(subject_id, DETAIL_CACHE_MAX_AGE_MS),
+        || deps.read_relations(subject_id),
     );
 
     let mut data = SubjectDetailData {
-        subject: subject_slot.value,
+        // 收藏内嵌条目只是预览，不能借用收藏的时间戳跳过详情刷新。
+        subject: subject_slot.value.or_else(|| {
+            collection_slot.value.as_ref()
+                .filter(|c| c.subject_id == subject_id && c.subject.id == subject_id)
+                .map(|c| c.subject.clone())
+                .or_else(|| deps.read_subject_preview(subject_id))
+        }),
         collection: collection_slot.value,
         episodes: episodes_slot.value,
         persons: persons_slot.value.unwrap_or_default(),
@@ -890,7 +917,10 @@ struct ConfirmDialogState {
 fn subject_needs_refresh(slot_needs_refresh: bool, subject: Option<&Subject>) -> bool {
     slot_needs_refresh
         || subject.is_none_or(|s| {
-            s.summary.trim().is_empty() || !is_useful_image_url(Some(&s.images.large))
+            // 旧缓存里即使有封面和 infobox，简介也可能已被收藏预览截断。
+            s.summary.trim().is_empty()
+                || s.summary.chars().count() == 120
+                || !is_useful_image_url(Some(&s.images.large))
         })
 }
 
@@ -1039,11 +1069,24 @@ fn key_badge(key: &'static str, label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+fn detail_load_is_current(
+    route: &Route,
+    loaded_subject_id: Option<u64>,
+    generation: u64,
+    subject_id: u64,
+    expected_gen: u64,
+) -> bool {
+    generation == expected_gen
+        && loaded_subject_id == Some(subject_id)
+        && *route == Route::SubjectDetail(subject_id as i64)
+}
+
 /// Bangumi 条目详情页。
 pub struct SubjectDetailPage {
     app_state: Entity<AppState>,
     loaded_subject_id: Option<u64>,
     load_generation: u64,
+    refresh_abort: Option<tokio::task::AbortHandle>,
     detail_data: SubjectDetailData,
     target_ep: Option<u32>,
     palette_open: bool,
@@ -1066,6 +1109,14 @@ impl SubjectDetailPage {
 
         let live_for_obs = live_collection.clone();
         cx.observe(&app_state, move |this, state_ent, cx| {
+            if let Some(id) = this.loaded_subject_id
+                && state_ent.read(cx).route() != &Route::SubjectDetail(id as i64)
+            {
+                this.loaded_subject_id = None;
+                if let Some(task) = this.refresh_abort.take() {
+                    task.abort();
+                }
+            }
             if !sync_detail_shortcut_route_state(
                 state_ent.read(cx).route(),
                 &mut this.shortcut_handle,
@@ -1104,6 +1155,7 @@ impl SubjectDetailPage {
             app_state,
             loaded_subject_id: None,
             load_generation: 0,
+            refresh_abort: None,
             detail_data: SubjectDetailData::default(),
             target_ep: None,
             palette_open: false,
@@ -1168,6 +1220,18 @@ impl SubjectDetailPage {
 
         let (db, client, runtime, username) = {
             let state = self.app_state.read(cx);
+            // 首帧直接使用当前列表，不在 GPUI 线程等待 SQLite 锁或网络。
+            self.detail_data.collection = self.live_collection.lock().ok()
+                .and_then(|guard| guard.1.value.clone());
+            self.detail_data.subject = self.detail_data.collection.as_ref()
+                .filter(|c| c.subject.id == subject_id)
+                .map(|c| c.subject.clone())
+                .or_else(|| {
+                    state.calendar_memory()?.iter()
+                        .flat_map(|day| &day.items)
+                        .find(|s| s.id == subject_id)
+                        .map(Subject::from)
+                });
             let uname = if state.username().is_empty() {
                 None
             } else {
@@ -1183,47 +1247,47 @@ impl SubjectDetailPage {
         let deps = Arc::new(BangumiDetailDeps {
             db,
             client,
+            preview: self.detail_data.subject.clone(),
             live_collection: self.live_collection.clone(),
         });
 
         cx.spawn(async move |weak, cx| {
-            let (initial, settled_fut) = runtime
+            let Ok((initial, settled_fut)) = runtime
                 .spawn(async move { load_subject_detail_data(subject_id, username, deps).await })
                 .await
-                .unwrap_or_else(|_| {
-                    let empty = DetailSnapshot {
-                        data: SubjectDetailData::default(),
-                        updated_at: DetailTimes::default(),
-                        collection_protected: false,
-                    };
-                    (empty.clone(), Box::pin(async move { empty }))
-                });
-
-            let ok = weak
-                .update(cx, |this, cx| {
-                    if this.load_generation != expected_gen || this.loaded_subject_id != Some(subject_id)
-                    {
-                        return;
-                    }
-                    this.detail_data = initial.data;
-                    cx.notify();
-                })
-                .is_ok();
-
-            if !ok {
+            else {
                 return;
-            }
+            };
 
-            let settled = runtime.spawn(settled_fut).await.ok();
-            if let Some(final_snap) = settled {
+            let current = |this: &Self, cx: &App| {
+                detail_load_is_current(
+                    this.app_state.read(cx).route(),
+                    this.loaded_subject_id,
+                    this.load_generation,
+                    subject_id,
+                    expected_gen,
+                )
+            };
+            let Ok(Some(task)) = weak.update(cx, |this, cx| {
+                if !current(this, cx) {
+                    return None;
+                }
+                this.detail_data = initial.data;
+                cx.notify();
+                let task = runtime.spawn(settled_fut);
+                this.refresh_abort = Some(task.abort_handle());
+                Some(task)
+            }) else {
+                return;
+            };
+
+            if let Ok(settled) = task.await {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.load_generation != expected_gen
-                        || this.loaded_subject_id != Some(subject_id)
-                    {
-                        return;
+                    if current(this, cx) {
+                        this.refresh_abort = None;
+                        this.detail_data = settled.data;
+                        cx.notify();
                     }
-                    this.detail_data = final_snap.data;
-                    cx.notify();
                 });
             }
         })
@@ -1493,12 +1557,19 @@ impl SubjectDetailPage {
                 cx,
             )
         });
-        if res.is_ok() {
-            self.target_ep = None;
+        if let Err(err) = res {
+            let message = match err {
+                CoreError::Storage(code) if code == "SQLITE_READONLY" => {
+                    "数据库只读，进度未保存。请检查应用写入权限"
+                }
+                CoreError::Storage(code) if code == "SQLITE_BUSY" => {
+                    "本地数据库正忙，进度未保存，请稍后重试"
+                }
+                _ => "后台任务创建失败，请稍后重试",
+            };
+            self.app_state.read(cx).show_toast(ToastRequest::error(message));
         } else {
-            self.app_state
-                .read(cx)
-                .show_toast(ToastRequest::error("后台任务创建失败，请稍后重试"));
+            self.target_ep = None;
         }
         cx.notify();
     }
@@ -3344,6 +3415,84 @@ mod tests {
         .await;
     }
 
+    #[test]
+    fn detail_batches_are_bound_to_route_and_generation() {
+        let current = |route: &Route, loaded, generation| {
+            detail_load_is_current(route, loaded, generation, 1, 10)
+        };
+        assert!(current(&Route::SubjectDetail(1), Some(1), 10));
+        assert!(!current(&Route::SubjectDetail(2), Some(1), 10));
+        assert!(!current(&Route::Collections, Some(1), 10));
+        assert!(!current(&Route::SubjectDetail(1), None, 10));
+        assert!(!current(&Route::SubjectDetail(1), Some(1), 12));
+    }
+
+    #[test]
+    fn fresh_local_hit_skips_fallback_reads() {
+        let slot = resolve_local_slot(100, None, || Ok(Some(1)), || panic!("重复读取旧快照"));
+        assert_eq!(slot.value, Some(1));
+        assert!(!slot.needs_refresh);
+    }
+
+    #[tokio::test]
+    async fn sqlite_snapshot_precedes_generic_preview_and_stays_stale() {
+        use bangumini_core::api::{NoAuthProvider, ProxyHolder};
+        use bangumini_core::cache::CACHE_TTL_MS;
+
+        let db = SqliteCache::open_in_memory().unwrap();
+        let old = current_time_ms() - CACHE_TTL_MS - 1;
+        db.write_cached_subject_at(make_subject(1, "过期详情"), old).unwrap();
+        db.write_cached_value("preview", &make_subject(1, "新列表预览")).unwrap();
+        let col = make_collection(7, CollectionType::Doing);
+        db.write_cached_collection_at("fixture", &col, old).unwrap();
+        let persons = vec![RelatedPerson { id: 9, ..Default::default() }];
+        db.write_subject_entry_at(1, "persons", &persons, old).unwrap();
+        let deps = Arc::new(BangumiDetailDeps {
+            db: db.clone(),
+            client: Arc::new(BangumiClient::new(
+                Arc::new(ProxyHolder::new(None)),
+                Arc::new(NoAuthProvider),
+            )),
+            preview: None,
+            live_collection: Arc::new(StdMutex::new((1, LiveCollectionEntry::default()))),
+        });
+        let (initial, _refresh) =
+            load_subject_detail_data(1, Some("fixture".into()), deps).await;
+        assert_eq!(initial.data.subject.unwrap().name_cn, "过期详情");
+        assert_eq!(initial.data.collection, Some(col));
+        assert_eq!(initial.data.persons, persons);
+        assert_eq!(initial.updated_at, DetailTimes::default());
+        assert!(db.read_cached_subject(1).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_collection_preview_is_visible_before_refresh() {
+        let mut col = make_collection(2, CollectionType::Doing);
+        col.subject.images.large = "https://lain.bgm.tv/pic/cover/l/1.jpg".into();
+        let deps = MockDetailDeps::new(make_subject(1, "详情"), col);
+        deps.disk_subject.lock().unwrap().remove(&1);
+
+        let (initial, refresh) =
+            load_subject_detail_data(1, Some("fixture".into()), deps.clone()).await;
+        assert!(deps.started_requests.lock().unwrap().is_empty());
+        assert_eq!(initial.data.subject.as_ref().map(|s| s.name_cn.as_str()), Some("缓存条目"));
+        assert_eq!(initial.updated_at.subject, 0);
+        assert_eq!(initial.data.persons[0].name, "缓存制作人员");
+
+        let task = tokio::spawn(refresh);
+        respond(&deps.pending_subject, "subject", 1, Ok(make_subject(1, "网络详情"))).await;
+        respond(&deps.pending_collection, "collection", 1, Err(CoreError::Network("offline".into()))).await;
+        respond(&deps.pending_episodes, "episodes", 1, Err(CoreError::Network("offline".into()))).await;
+        respond(&deps.pending_persons, "persons", 1, Err(CoreError::Network("offline".into()))).await;
+        respond(&deps.pending_characters, "characters", 1, Ok(Vec::new())).await;
+        respond(&deps.pending_relations, "relations", 1, Ok(Vec::new())).await;
+        let settled = task.await.unwrap();
+        assert_eq!(settled.data.subject.unwrap().name_cn, "网络详情");
+        assert_eq!(settled.data.persons, initial.data.persons);
+        assert_eq!(settled.data.episodes, initial.data.episodes);
+        assert_eq!(settled.data.collection, initial.data.collection);
+    }
+
     #[tokio::test]
     async fn ported_test_subject_detail_two_phase_suite() {
         // 1. 离线汇总、乱序与派生音乐艺术家请求、批处理落盘与本地变更保护
@@ -3584,6 +3733,25 @@ mod tests {
         assert!(expired.pending_subject.lock().unwrap().contains_key(&("subject".into(), 1)));
         resolve_defaults(&expired).await;
         let _ = es_task.await.unwrap();
+    }
+
+    #[test]
+    fn truncated_summary_is_refetched_and_full_text_survives_list_refresh() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let mut preview = make_subject(1, "预览");
+        preview.images.large = "https://lain.bgm.tv/cover.jpg".into();
+        preview.summary = "简".repeat(120);
+        let mut detail = preview.clone();
+        detail.summary.push_str("完整结尾
+
+[简介原文]
+原文");
+        db.write_cached_subject(detail.clone()).unwrap();
+        db.write_cached_subject_previews(&[preview.clone()]).unwrap();
+        let cached = db.read_cached_subject(1).unwrap().unwrap();
+        assert_eq!(cached.summary, detail.summary);
+        assert!(subject_needs_refresh(false, Some(&preview)));
+        assert!(!subject_needs_refresh(false, Some(&cached)));
     }
 
     #[test]

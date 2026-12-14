@@ -480,7 +480,7 @@ impl CalendarPage {
                                 let _ = db_bg.write_cached_subject_small_previews(&all_smalls);
                                 let _ = db_bg.write_cached_value(CALENDAR_CACHE_KEY, &data_bg);
                             });
-                            Ok(data)
+                            Ok((data, true))
                         }
                         Err(err) => {
                             if !has_data
@@ -489,7 +489,7 @@ impl CalendarPage {
                                         CALENDAR_CACHE_KEY,
                                     )
                             {
-                                return Ok(stale.payload);
+                                return Ok((stale.payload, false));
                             }
                             Err(err.to_string())
                         }
@@ -502,11 +502,15 @@ impl CalendarPage {
                 this.is_loading = false;
                 let mut should_notify = true;
                 match res {
-                    Ok(Ok(data)) => {
+                    Ok(Ok((data, from_network))) => {
                         this.last_fetched_at_ms = current_time_ms();
                         this.load_error = None;
-                        if this.raw_calendar.as_deref() != Some(data.as_slice()) {
+                        let changed = this.raw_calendar.as_deref() != Some(data.as_slice());
+                        if changed {
                             this.set_raw_calendar(data.clone());
+                        }
+                        // 即使与磁盘快照相同，首次网络成功也要通知收藏页；离线回退不算成功。
+                        if from_network && (changed || this.app_state.read(cx).calendar_memory().is_none()) {
                             this.app_state.update(cx, |s, cx| {
                                 s.set_calendar_memory(data, cx);
                             });
@@ -712,7 +716,6 @@ impl CalendarPage {
             None
         };
         let cover_url = get_preferred_subject_cover_url(&subject.images).map(str::to_string);
-        let offset = self.cached_offsets.get(&subject.id).copied().unwrap_or(0);
         let score = subject.rating.as_ref().map(|r| r.score).unwrap_or(0.0);
         let collection_status = self.app_state.read(cx).collection_status(subject.id);
 
@@ -727,7 +730,6 @@ impl CalendarPage {
             .subtitle(subtitle)
             .size(size)
             .selected(idx == self.focused_index)
-            .offset_days(offset)
             .score(score)
             .rank(subject.rank)
             .on_click(move |_, _, cx| {

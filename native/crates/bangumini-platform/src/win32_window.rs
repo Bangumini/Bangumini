@@ -18,10 +18,10 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SC_KEYMENU,
-    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NCDESTROY,
-    WM_SYSCOMMAND, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    SC_KEYMENU, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_NCDESTROY, WM_SYSCOMMAND, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// 窗口展示后抑制失焦自动隐藏的宽限时长（400ms，对齐原 `show_window` 契约）。
@@ -307,13 +307,22 @@ pub fn hwnd_from_isize(raw: isize) -> HWND {
 /// 移除 `WS_EX_APPWINDOW` 并添加 `WS_EX_TOOLWINDOW`，使主窗口不出现在任务栏中。
 #[cfg(windows)]
 pub fn apply_toolwindow_style(hwnd: HWND) -> CoreResult<()> {
+    set_taskbar_fallback(hwnd, false)
+}
+
+/// 托盘无法注册时保留任务栏入口，不让应用隐藏后无法找回。
+#[cfg(windows)]
+pub fn set_taskbar_fallback(hwnd: HWND, fallback: bool) -> CoreResult<()> {
     if hwnd.is_invalid() {
         return Err(CoreError::Validation("invalid HWND".to_string()));
     }
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next_style =
-            (ex_style & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize);
+        let next_style = if fallback {
+            (ex_style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize
+        } else {
+            (ex_style & !(WS_EX_APPWINDOW.0 as isize)) | WS_EX_TOOLWINDOW.0 as isize
+        };
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
         SetWindowPos(
             hwnd,
@@ -574,7 +583,7 @@ pub fn set_always_on_top(hwnd: HWND, pinned: bool) -> CoreResult<()> {
 
 #[cfg(windows)]
 pub fn is_window_visible(hwnd: HWND) -> bool {
-    !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd).as_bool() }
+    !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 #[cfg(windows)]
@@ -586,7 +595,8 @@ pub fn is_window_focused(hwnd: HWND) -> bool {
 pub fn show_window_raw(hwnd: HWND) {
     if !hwnd.is_invalid() {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let mode = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(hwnd, mode);
         }
     }
 }
@@ -595,7 +605,10 @@ pub fn show_window_raw(hwnd: HWND) {
 pub fn hide_window_raw(hwnd: HWND) {
     if !hwnd.is_invalid() {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let taskbar = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW.0 as isize != 0;
+            if !IsIconic(hwnd).as_bool() || !taskbar {
+                let _ = ShowWindow(hwnd, if taskbar { SW_MINIMIZE } else { SW_HIDE });
+            }
         }
     }
 }

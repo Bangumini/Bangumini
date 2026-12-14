@@ -10,6 +10,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 /// 嵌入的托盘 PNG 图标（复用既有 `src-tauri/icons/32x32.png`）。
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
+const TRAY_TOOLTIP: &str = "Bangumini";
+
 pub const TRAY_MENU_TOGGLE_ID: &str = "toggle";
 pub const TRAY_MENU_SHORTCUT_ID: &str = "global-shortcut";
 pub const TRAY_MENU_QUIT_ID: &str = "quit";
@@ -129,15 +131,12 @@ impl TrayController {
     /// 必须在运行 Win32 消息循环的主线程中调用。
     pub fn new(sender: Sender<TrayEvent>) -> CoreResult<Self> {
         install_global_dispatchers();
-        if let Ok(mut guard) = TRAY_SENDER.lock() {
-            *guard = Some(sender);
-        }
 
         let icon = load_tray_icon()?;
         let items = build_tray_menu(true)?;
 
         let tray_icon = TrayIconBuilder::new()
-            .with_tooltip("Bangumini")
+            .with_tooltip(TRAY_TOOLTIP)
             .with_icon(icon)
             .with_menu(Box::new(items.menu))
             .with_menu_on_left_click(false)
@@ -145,10 +144,23 @@ impl TrayController {
             .build()
             .map_err(|e| CoreError::Other(format!("failed to build TrayIcon: {e}")))?;
 
+        // 构建成功后才接管事件，避免初始化失败时留下无主的发送器。
+        *TRAY_SENDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
         Ok(Self {
             tray_icon: Some(tray_icon),
             shortcut_item: items.global_shortcut,
         })
+    }
+
+    /// Windows 上 build 成功不代表 Explorer 接受了 NIM_ADD。用相同提示文字发出
+    /// NIM_MODIFY 验证注册；不依赖 rect()，以免误判被系统折叠的图标。
+    pub fn check_registration(&self) -> CoreResult<()> {
+        let icon = self
+            .tray_icon
+            .as_ref()
+            .ok_or_else(|| CoreError::Other("tray controller has already shut down".into()))?;
+        icon.set_tooltip(Some(TRAY_TOOLTIP))
+            .map_err(|e| CoreError::Other(format!("failed to confirm tray registration: {e}")))
     }
 
     /// 同步 `Global Shortcut` 菜单项的勾选状态（用于状态同步或注册失败回滚）。
@@ -163,10 +175,10 @@ impl TrayController {
     /// 显式销毁 `TrayIcon` 并断开事件发送器；应在事件循环退出前（如 `cx.on_app_quit`）调用，
     /// 以避免程序退出后卸载图标产生 `Error removing system tray icon`。
     pub fn shutdown(&mut self) {
-        if let Ok(mut guard) = TRAY_SENDER.lock() {
-            *guard = None;
+        if let Some(icon) = self.tray_icon.take() {
+            *TRAY_SENDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            drop(icon);
         }
-        drop(self.tray_icon.take());
     }
 }
 
@@ -190,9 +202,25 @@ mod tests {
         assert_eq!(width, 32);
         assert_eq!(height, 32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
-        assert!(rgba.iter().any(|&b| b != 0));
+        assert!(rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
 
         load_tray_icon().expect("tray_icon::Icon::from_rgba must succeed");
+    }
+
+    #[test]
+    fn repeated_shutdown_does_not_disconnect_a_replacement_tray() {
+        let mut old = TrayController {
+            tray_icon: None,
+            shortcut_item: build_tray_menu(true).unwrap().global_shortcut,
+        };
+        old.shutdown();
+        assert!(old.check_registration().is_err());
+        let (sender, receiver) = async_channel::unbounded();
+        *TRAY_SENDER.lock().unwrap() = Some(sender);
+        drop(old);
+        dispatch_tray_event(TrayEvent::ToggleWindow);
+        *TRAY_SENDER.lock().unwrap() = None;
+        assert_eq!(receiver.try_recv(), Ok(TrayEvent::ToggleWindow));
     }
 
     #[test]

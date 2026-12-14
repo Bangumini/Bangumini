@@ -393,6 +393,73 @@ mod tests {
         assert_eq!(recovered[0].run_after, 1_700_000_000_000);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn detail_progress_recovers_after_temporary_readonly_open() {
+        use crate::models::CollectionTaskPayload;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("bangumini-queue-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("bangumini.db");
+        // 保持另一个连接打开，以便覆盖主库和 WAL 各自降级只读的情况。
+        let owner = SqliteCache::open(&path).unwrap();
+        owner.with_connection(|c| {
+            c.execute_batch("ALTER TABLE collection_task_queue ADD COLUMN operation_id TEXT").unwrap();
+            Ok(())
+        }).unwrap();
+        for (file, mark_watched) in [(path.clone(), false), (dir.join("bangumini.db-wal"), true)] {
+            let orig = fs::metadata(&file).unwrap().permissions();
+            let mut perms = orig.clone();
+            perms.set_readonly(true);
+            fs::set_permissions(&file, perms).unwrap();
+            let db = SqliteCache::open(&path).unwrap();
+            let worker = CollectionTaskWorker::new(
+                db.clone(),
+                Arc::new(DefaultCollectionTaskExecutor::new(Arc::new(MockApi::new()))),
+                Arc::new(NoopCollectionTaskObserver),
+                None,
+                Arc::new(|| false),
+                Arc::new(|| false),
+            );
+            let payload = CompleteProgressTaskPayload {
+                username: USER.into(),
+                subject_id: SUBJECT_ID,
+                subject_title: "测试条目".into(),
+                previous_type: Some(CollectionType::Doing),
+                target_ep: if mark_watched { 2 } else { 1 },
+                total_ep: 2,
+                ensure_watching: false,
+                mark_watched,
+            };
+            let before = worker.get_queue().unwrap();
+            let result = worker.enqueue_complete_progress(payload.clone());
+            fs::set_permissions(&file, orig).unwrap();
+            assert!(matches!(result, Err(CoreError::Storage(code)) if code == "SQLITE_READONLY"));
+            assert_eq!(worker.get_queue().unwrap(), before);
+
+            let task = worker.enqueue_complete_progress(payload.clone()).unwrap().unwrap();
+            assert_eq!(task.status, PersistentCollectionTaskStatus::Pending);
+            assert_eq!(task.payload, CollectionTaskPayload::CompleteProgress(payload));
+            assert_eq!(get_collection_task_queue(&owner).unwrap(), vec![task]);
+            db.with_connection(|c| {
+                c.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                Ok(())
+            }).unwrap();
+        }
+        owner.with_connection(|c| {
+            c.execute_batch("PRAGMA query_only = ON").unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(matches!(
+            upsert_persistent_collection_task(&owner, "blocked", CollectionTaskKind::SetProgress, &()),
+            Err(CoreError::Storage(code)) if code == "SQLITE_READONLY"
+        ));
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+
     // ---------- Ported from scripts/test-collection-worker.mjs ----------
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 //! 2. `sync`：`AiringOffsetSyncSettings` 独立折叠卡片；
 //! 3. `shortcut`：全屏自动禁用开关 + `ShortcutRecorder`；
 //! 4. `proxy`：代理启停开关、当前代理摘要与 `ProxyModal` 弹窗触发；
-//! 5. `general`：复制带季度、跨季连续计数、开机自启动 (`autostart`) 与「从旧版 WebView2 重新导入配置」触发；
+//! 5. `general`：界面字号、复制带季度、跨季连续计数、开机自启动 (`autostart`) 与「从旧版 WebView2 重新导入配置」触发；
 //! 6. `update`：`latest.json` 更新检查、`minisign-verify` 安装包下载验签并启动安装或便携版链接跳转；
 //! 以及底部「关于」与「退出登录」。
 
@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use bangumini_core::api::DEFAULT_APP_VERSION;
 use bangumini_core::cache::current_time_ms;
-use bangumini_core::models::NativeConfig;
+use bangumini_core::models::{
+    DEFAULT_UI_FONT_SIZE_PX, MAX_UI_FONT_SIZE_PX, MIN_UI_FONT_SIZE_PX, NativeConfig,
+};
 use bangumini_core::traits::ToastRequest;
 use bangumini_core::updater::{
     AvailableUpdate, clear_skipped_version, get_portable_download_url, record_check_success,
@@ -23,6 +25,7 @@ use bangumini_platform::autostart;
 use bangumini_platform::distribution::DistributionKind;
 use chrono::{DateTime, Local};
 use gpui_kit::base::{Disableable as _, StyledExt as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -415,6 +418,54 @@ impl SettingsPage {
         card.into_any_element()
     }
 
+    fn render_font_size_control(&self, size: u8) -> AnyElement {
+        let button = |id, label, tooltip, disabled, target| {
+            let state = self.app_state.clone();
+            Button::new(id)
+                .label(label)
+                .tooltip(tooltip)
+                .small()
+                .outline()
+                .disabled(disabled)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    state.update(cx, |s, cx| {
+                        if s.set_ui_font_size(target, cx).is_err() {
+                            s.show_toast(ToastRequest::error("保存界面字号失败"));
+                        }
+                    });
+                })
+        };
+
+        h_flex()
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .child(button(
+                "font-size-decrease",
+                "−",
+                "缩小字号",
+                size <= MIN_UI_FONT_SIZE_PX,
+                size.saturating_sub(1),
+            ))
+            .child(Label::new(format!("{size} px")).text_xs())
+            .child(button(
+                "font-size-increase",
+                "+",
+                "放大字号",
+                size >= MAX_UI_FONT_SIZE_PX,
+                size.saturating_add(1),
+            ))
+            .child(button(
+                "font-size-reset",
+                "恢复默认",
+                "恢复默认字号",
+                size == DEFAULT_UI_FONT_SIZE_PX,
+                DEFAULT_UI_FONT_SIZE_PX,
+            ))
+            .into_any_element()
+    }
+
     fn render_row(
         &self,
         label: &'static str,
@@ -728,6 +779,11 @@ impl Render for SettingsPage {
 
         let general_body = v_flex()
             .gap_1()
+            .child(self.render_row(
+                "界面字号",
+                None,
+                self.render_font_size_control(config.ui.font_size_px),
+            ))
             .child(
                 self.render_row(
                     "复制条目名时带上季度",
@@ -1115,12 +1171,12 @@ impl Render for SettingsPage {
         if authenticated {
             let app_for_logout = self.app_state.clone();
             list = list.child(
-                div().pt_1().child(
+                h_flex().pt_1().child(
                     div()
                         .id("settings-logout")
-                        .self_start()
-                        .px_4()
-                        .py_2()
+                        .flex_none()
+                        .px_3()
+                        .py_1p5()
                         .rounded_md()
                         .bg(RaycastTokens::elevated())
                         .border_1()

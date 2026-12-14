@@ -17,7 +17,7 @@ use bangumini_platform::tray::{TrayController, TrayEvent};
 use bangumini_platform::win32_window::{
     FocusLossAction, WindowVisibilityState, apply_centered_logical_bounds, apply_toolwindow_style,
     hide_window, hwnd_as_isize, hwnd_from_handle, hwnd_from_isize, install_alt_space_blocker,
-    is_window_visible, set_always_on_top, show_window, toggle_window,
+    is_window_visible, set_always_on_top, set_taskbar_fallback, show_window, toggle_window,
 };
 use bangumini_ui::app_state::{AppSignalBridge, ShellAction};
 use bangumini_ui::theme::{WINDOW_HEIGHT, WINDOW_WIDTH};
@@ -89,6 +89,23 @@ fn install_panic_hook(smoke_exit: bool) {
     }));
 }
 
+fn ensure_tray(
+    tray: &mut Option<TrayController>,
+    sender: &Sender<TrayEvent>,
+) -> bangumini_core::traits::CoreResult<()> {
+    // 等待期间 tray-icon 可能已通过 TaskbarCreated 自动恢复，避免重复创建。
+    if let Some(current) = tray.as_ref()
+        && current.check_registration().is_ok()
+    {
+        return Ok(());
+    }
+    drop(tray.take());
+    let controller = TrayController::new(sender.clone())?;
+    controller.set_shortcut_checked(is_shortcut_enabled());
+    // 即使最后一次检查仍失败，也保留消息窗口，继续接收 TaskbarCreated。
+    tray.insert(controller).check_registration()
+}
+
 fn shutdown_tray(cx: &mut gpui_kit::App) {
     if cx.has_global::<ShellGlobals>()
         && let Some(mut tray) = cx.global_mut::<ShellGlobals>().tray.take()
@@ -156,6 +173,34 @@ fn smoke_window_metrics(hwnd_raw: isize) -> (bool, bool, i32, i32, bool) {
 }
 
 fn main() {
+    // --check-tray 保持原有退出码；--check-runtime 另测实际队列写权限，不启动同步。
+    let check_runtime = std::env::args().any(|arg| arg == "--check-runtime");
+    if check_runtime || std::env::args().any(|arg| arg == "--check-tray") {
+        let (sender, _receiver) = async_channel::unbounded();
+        let mut tray = None;
+        let result = ensure_tray(&mut tray, &sender);
+        drop(tray);
+        let mut code = 0;
+        match result {
+            Ok(()) => println!("tray_registered=true"),
+            Err(err) => {
+                eprintln!("tray_registered=false: {err}");
+                code |= 1;
+            }
+        }
+        if check_runtime {
+            use bangumini_core::cache::SqliteCache;
+            use bangumini_platform::paths::AppPaths;
+            match AppPaths::resolve().and_then(|paths| SqliteCache::probe_queue_write(&paths.db_path)) {
+                Ok(()) => println!("queue_writable=true"),
+                Err(err) => {
+                    eprintln!("queue_writable=false: {err}");
+                    code |= 2;
+                }
+            }
+        }
+        std::process::exit(code);
+    }
     let smoke_exit = std::env::args().any(|a| a == "--smoke-exit");
     install_panic_hook(smoke_exit);
     let launched_autostart = autostart::is_launched_with_autostart();
@@ -177,7 +222,40 @@ fn main() {
             let (bridge_tx, bridge_rx) = async_channel::unbounded::<AppSignalBridge>();
             let (recorder_tx, recorder_rx) = async_channel::unbounded();
 
-            let tray = TrayController::new(tray_tx).ok();
+            let hwnd_cell = Arc::new(AtomicIsize::new(0));
+            let mut tray = None;
+            let mut tray_retry = None;
+            if let Err(err) = ensure_tray(&mut tray, &tray_tx) {
+                bangumini_core::startup_log::append_startup_log(
+                    "WARN",
+                    &format!("system tray initialization failed: {err}; retrying"),
+                );
+                // 登录自启时 Explorer 可能尚未就绪；等待不阻塞 GPUI 主线程。
+                let retry_hwnd = hwnd_cell.clone();
+                tray_retry = Some(cx.spawn(async move |cx| {
+                    for delay_ms in [300, 1000, 2000, 4000, 8000] {
+                        cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                        let result = cx.update(|cx| {
+                            ensure_tray(&mut cx.global_mut::<ShellGlobals>().tray, &tray_tx)
+                        });
+                        match result {
+                            Ok(()) => {
+                                let raw = retry_hwnd.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    let _ = apply_toolwindow_style(hwnd_from_isize(raw));
+                                }
+                                bangumini_core::startup_log::append_startup_log(
+                                    "INFO", "system tray registration recovered",
+                                );
+                                break;
+                            }
+                            Err(err) => bangumini_core::startup_log::append_startup_log(
+                                "WARN", &format!("system tray retry failed: {err}"),
+                            ),
+                        }
+                    }
+                }));
+            }
             let hotkey = match HotkeyManager::with_sender(hotkey_tx) {
                 Ok(manager) => {
                     if !smoke_exit
@@ -205,14 +283,16 @@ fn main() {
 
             cx.set_global(ShellGlobals { tray, hotkey });
 
-            // 在消息循环退出前显式释放 TrayIcon，避免 stderr 报 Error removing system tray icon
-            cx.on_app_quit(|cx| {
+            let taskbar_fallback = tray_retry.is_some();
+            // 退出前取消重试并释放托盘图标。
+            cx.on_app_quit(move |cx| {
+                drop(tray_retry.take());
                 shutdown_tray(cx);
                 async {}
             })
             .detach();
 
-            let show_on_launch = !launched_autostart || smoke_exit;
+            let show_on_launch = !launched_autostart || smoke_exit || taskbar_fallback;
             let bounds = WindowBounds::centered(None, size(WINDOW_WIDTH, WINDOW_HEIGHT), cx);
             let options = WindowOptions {
                 window_bounds: Some(bounds),
@@ -223,12 +303,11 @@ fn main() {
                 kind: WindowKind::Normal,
                 is_movable: true,
                 is_resizable: false,
-                is_minimizable: false,
+                is_minimizable: taskbar_fallback,
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             };
 
-            let hwnd_cell = Arc::new(AtomicIsize::new(0));
             let hwnd_for_open = hwnd_cell.clone();
             let vis_for_open = visibility_state.clone();
             let bridge_for_open = bridge_tx.clone();
@@ -240,7 +319,15 @@ fn main() {
                     let raw = hwnd_as_isize(hwnd);
                     hwnd_for_open.store(raw, Ordering::SeqCst);
                     vis_for_open.attach_hwnd(hwnd);
-                    let _ = apply_toolwindow_style(hwnd);
+                    // GPUI 打开窗口前，Explorer 可能已在重试阶段恢复。
+                    let fallback = taskbar_fallback && !cx.global::<ShellGlobals>()
+                        .tray.as_ref().is_some_and(|tray| tray.check_registration().is_ok());
+                    if let Err(err) = set_taskbar_fallback(hwnd, fallback) {
+                        bangumini_core::startup_log::append_startup_log(
+                            "WARN",
+                            &format!("failed to configure taskbar visibility: {err}"),
+                        );
+                    }
                     let _ = install_alt_space_blocker(hwnd);
                     let _ = apply_centered_logical_bounds(
                         hwnd,
@@ -343,11 +430,17 @@ fn main() {
                     {
                         let raw = hwnd_cell.load(Ordering::SeqCst);
                         let (toolwindow, appwindow, w, h, visible) = smoke_window_metrics(raw);
+                        let tray_registered = cx.update(|cx| {
+                            cx.global::<ShellGlobals>().tray.as_ref().is_some_and(|tray| {
+                                tray.check_registration().is_ok()
+                            })
+                        });
                         println!(
-                            "[bangumini-smoke] hwnd=0x{raw:x} toolwindow={toolwindow} appwindow={appwindow} client={w}x{h} visible={visible}"
+                            "[bangumini-smoke] hwnd=0x{raw:x} toolwindow={toolwindow} appwindow={appwindow} client={w}x{h} visible={visible} tray_registered={tray_registered}"
                         );
-                        if !toolwindow {
-                            eprintln!("[bangumini-smoke] expected WS_EX_TOOLWINDOW=true");
+                        if !toolwindow || !tray_registered {
+                            eprintln!("[bangumini-smoke] expected WS_EX_TOOLWINDOW and a registered tray icon");
+                            cx.update(shutdown_tray);
                             std::process::exit(1);
                         }
                     }

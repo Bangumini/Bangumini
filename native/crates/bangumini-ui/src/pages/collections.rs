@@ -21,8 +21,8 @@ use bangumini_core::api::{AniListClient, BangumiClient, UserCollectionsParams};
 use bangumini_core::cache::{
     AIRING_REFRESH_MIN_INTERVAL, CALENDAR_CACHE_KEY, CollectionPatch, SqliteCache,
     apply_collection_patch, backfill_total_episodes_from_cache, current_time_ms,
-    diff_collection_list, get_collections_cache_key, get_preferred_subject_cover_url,
-    merge_concurrent_collection_changes, read_airing_cache_record, read_episode_schedule_cache,
+    diff_collection_list, get_airing_cache_key, get_collections_cache_key, get_episode_cache_key,
+    get_preferred_subject_cover_url, merge_concurrent_collection_changes, read_episode_schedule_cache,
     should_refresh_airing_record, should_refresh_episode_record, write_airing_cache_record,
     write_episode_schedule_cache,
 };
@@ -790,27 +790,36 @@ pub fn load_offline_collections_snapshot(
     let mut airing_records = HashMap::new();
     let mut episodes_map = HashMap::new();
     if is_watching && let Some(ref p) = page {
-        for c in &p.data {
-            if let Ok(Some(rec)) = read_airing_cache_record(db, c.subject_id) {
+        // 先用现有排期完成首屏分组；是否需要后台刷新仍由原始检查时间决定。
+        let airing_keys: Vec<_> = p
+            .data
+            .iter()
+            .map(|c| get_airing_cache_key(c.subject_id))
+            .collect();
+        let mut cached_airing = db
+            .read_cached_values_allow_stale::<AiringCacheRecord>(&airing_keys)
+            .unwrap_or_default();
+        for (c, key) in p.data.iter().zip(airing_keys) {
+            if let Some(rec) = cached_airing.remove(&key) {
                 airing_records.insert(c.subject_id, rec);
             }
         }
-        let sel = select_airing_subjects(&p.data, Some(&calendar), true);
-        for id in sel.all_episode_ids {
-            if let Ok(Some(ep_cache)) = read_episode_schedule_cache(db, id) {
-                let main_eps: Vec<Episode> = ep_cache
-                    .episodes
-                    .into_iter()
-                    .filter(|e| e.ep_type == 0)
-                    .collect();
-                episodes_map.insert(id, (main_eps, ep_cache.checked_at));
-            } else if let Ok(Some(detail_eps)) = db.read_cached_episodes(id) {
-                let main_eps: Vec<Episode> = detail_eps
-                    .data
-                    .into_iter()
-                    .filter(|e| e.ep_type == 0)
-                    .collect();
-                episodes_map.insert(id, (main_eps, 0));
+        let ids = select_airing_subjects(&p.data, Some(&calendar), true).all_episode_ids;
+        let keys: Vec<_> = ids.iter().copied().map(get_episode_cache_key).collect();
+        let mut schedules = db
+            .read_cached_values_allow_stale::<EpisodeScheduleCache>(&keys)
+            .unwrap_or_default();
+        for (id, key) in ids.into_iter().zip(keys) {
+            let (mut episodes, checked_at) = match schedules.remove(&key) {
+                Some(rec) => (rec.episodes, rec.checked_at),
+                None => (Vec::new(), 0),
+            };
+            episodes.retain(|ep| ep.ep_type == 0);
+            if !episodes.is_empty() {
+                episodes_map.insert(id, (episodes, checked_at));
+            } else if let Ok(Some(mut detail)) = db.read_cached_episodes(id) {
+                detail.data.retain(|ep| ep.ep_type == 0);
+                episodes_map.insert(id, (detail.data, 0));
             }
         }
     }
@@ -926,6 +935,20 @@ struct CollectionsShortcutKey {
     is_watching: bool,
     has_items: bool,
     search_empty: bool,
+}
+
+fn clear_resolved_errors(
+    collection: &mut Option<String>,
+    calendar: &mut Option<String>,
+    collection_loaded: bool,
+    calendar_loaded: bool,
+) {
+    if collection_loaded {
+        *collection = None;
+    }
+    if calendar_loaded {
+        *calendar = None;
+    }
 }
 
 pub struct CollectionsPage {
@@ -1316,6 +1339,9 @@ impl CollectionsPage {
                 None
             }
         };
+        // 首次请求失败后，自动刷新、Ctrl+R 或日历页可能已独立补齐数据。
+        // 本地离线快照只在 model 中，不作为网络成功的依据。
+        self.clear_recovered_errors(collection_type, cx);
         if let Some(inputs) = network_inputs_to_commit
             && self.model.commit_snapshot(
                 &scope_key,
@@ -1399,6 +1425,16 @@ impl CollectionsPage {
         }
     }
 
+    fn clear_recovered_errors(&mut self, collection_type: CollectionType, cx: &Context<Self>) {
+        let state = self.app_state.read(cx);
+        clear_resolved_errors(
+            &mut self.collections_error,
+            &mut self.calendar_error,
+            state.collections_memory().contains_key(&collection_type.as_u8()),
+            state.calendar_memory().is_some(),
+        );
+    }
+
     fn kick_swr_refresh(
         &mut self,
         collection_type: CollectionType,
@@ -1430,6 +1466,7 @@ impl CollectionsPage {
             return;
         }
 
+        let session = self.app_state.read(cx).session_revision();
         let app_weak = self.app_state.downgrade();
         let baseline = existing_mem.or_else(|| {
             self.model.committed.as_ref().and_then(|c| {
@@ -1561,6 +1598,13 @@ impl CollectionsPage {
 
             let _ = app_for_fetch.update(cx, |s, cx| s.end_fetch("收藏", cx));
 
+            if !cx.update(|cx| {
+                let state = app_for_fetch.read(cx);
+                state.session_revision() == session
+                    && scope_key_for(state.username(), collection_type) == scope_key
+            }) {
+                return;
+            }
             let mut final_col_page: Option<PagedResponse<UserCollection>> = None;
             let mut final_cal: Option<Vec<CalendarItem>> = None;
             let col_err = col_res.as_ref().err().cloned();
@@ -1596,6 +1640,9 @@ impl CollectionsPage {
             }
 
             let _ = weak.update(cx, |this, cx| {
+                if Self::current_collection_type(this.app_state.read(cx)) != collection_type {
+                    return;
+                }
                 if final_col_page.is_some() {
                     this.collections_error = None;
                     for c in &final_col_page.as_ref().unwrap().data {
@@ -1609,6 +1656,8 @@ impl CollectionsPage {
                 } else if let Some(err) = cal_err {
                     this.calendar_error = Some(err);
                 }
+                // 较早发出的请求可能比成功的手动刷新更晚返回。
+                this.clear_recovered_errors(collection_type, cx);
                 if (final_col_page.is_some() || final_cal.is_some())
                     && this.model.committed.as_ref().is_some_and(|c| c.scope_key == scope_key)
                 {
@@ -2451,7 +2500,7 @@ impl Render for CollectionsPage {
                 );
             }
         }
-        if let Some(ref err) = self.calendar_error {
+        if is_watching && let Some(ref err) = self.calendar_error {
             if committed_for_scope.is_none_or(|c| c.inputs.calendar.is_empty()) {
                 list_items.push(
                     div()
@@ -2464,7 +2513,7 @@ impl Render for CollectionsPage {
                         )
                         .into_any_element(),
                 );
-            } else if is_watching {
+            } else {
                 list_items.push(
                     div()
                         .px_1()
@@ -2552,9 +2601,7 @@ impl Render for CollectionsPage {
             if let Some(lbl) = display_label {
                 row = row.progress_badge(lbl.to_string());
             }
-            if offset_days != 0 {
-                row = row.offset_days(offset_days);
-            }
+            row = row.offset_days(manual_offset_badge_days(col_type, offset_days));
             if let Some(sc) = score {
                 row = row.score(sc);
             }
@@ -2634,6 +2681,14 @@ impl Render for CollectionsPage {
     }
 }
 
+fn manual_offset_badge_days(collection_type: CollectionType, days: i32) -> i32 {
+    if collection_type == CollectionType::Doing {
+        days
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bangumini_core::cache::merge_airing_record_maps;
@@ -2647,6 +2702,16 @@ mod tests {
     use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
 
     use super::*;
+
+    #[test]
+    fn manual_offset_badges_only_appear_in_watching_collections() {
+        for offset in [-7, 0, 3] {
+            for category in CollectionType::ALL {
+                let expected = if category == CollectionType::Doing { offset } else { 0 };
+                assert_eq!(manual_offset_badge_days(category, offset), expected);
+            }
+        }
+    }
 
     fn make_subject(id: u64) -> Subject {
         Subject {
@@ -2719,6 +2784,72 @@ mod tests {
     }
 
     // ---------- 1:1 移植自 scripts/test-collections-render.mjs ----------
+
+    #[test]
+    fn stale_refresh_errors_clear_independently_after_network_success() {
+        let mut collection = Some("收藏请求失败".to_owned());
+        let mut calendar = Some("日历请求失败".to_owned());
+        clear_resolved_errors(&mut collection, &mut calendar, false, false);
+        assert!(collection.is_some() && calendar.is_some());
+        clear_resolved_errors(&mut collection, &mut calendar, true, false);
+        assert!(collection.is_none() && calendar.is_some());
+        clear_resolved_errors(&mut collection, &mut calendar, false, true);
+        assert!(collection.is_none() && calendar.is_none());
+    }
+
+    #[test]
+    fn offline_group_uses_schedule_before_network_refresh() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let key = get_collections_cache_key(CollectionType::Doing, "fixture");
+        let page = PagedResponse {
+            data: vec![make_collection(7, 1)],
+            total: 1,
+            limit: 1,
+            offset: 0,
+        };
+        db.write_cached_value(&key, &page).unwrap();
+        db.write_cached_value(CALENDAR_CACHE_KEY, &make_calendar(1, &[7]))
+            .unwrap();
+        let schedule = EpisodeScheduleCache {
+            episodes: make_episodes_1_to_3(),
+            checked_at: 1,
+        };
+        let ep_key = get_episode_cache_key(7);
+        db.write_cached_value_at(&ep_key, &schedule, 1).unwrap();
+
+        for read_only in [false, true] {
+            if read_only {
+                db.write_cached_value(&ep_key, &schedule).unwrap();
+                db.with_connection(|conn| {
+                    conn.execute_batch("PRAGMA query_only = ON").unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let (page, calendar, records, episodes, _) =
+                load_offline_collections_snapshot(&db, "fixture", CollectionType::Doing, &[]);
+            let mut model = CollectionsProjectionModel::default();
+            model.absorb_airing_records(&records);
+            for (id, (eps, checked)) in episodes {
+                model.absorb_episode_schedule(id, eps, checked);
+            }
+            let inputs = model.build_inputs_for(page.unwrap().data, calendar);
+            let projected = project_collections_display(
+                &inputs,
+                CollectionType::Doing,
+                1,
+                jst_ms("2000-01-10", 12, 0),
+                &AiringOffsets::default(),
+                &HashMap::new(),
+                &[],
+                "fixture",
+                &HashMap::new(),
+                false,
+            );
+            assert_eq!(projected.sorted[0].group, SortedGroup::AiringNotCaught);
+            assert_eq!(projected.sorted[0].aired_ep, 3);
+        }
+    }
 
     #[test]
     fn ported_test_collections_render_member_changes_and_stale_snapshot_protection() {

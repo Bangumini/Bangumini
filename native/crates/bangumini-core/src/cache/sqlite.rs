@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -158,7 +158,8 @@ pub fn merge_subject_preview(current: Option<&Subject>, incoming: Subject) -> Su
             current.subject_type
         },
         images: merge_subject_images(&current.images, &incoming.images),
-        summary: if !incoming.summary.is_empty() {
+        // 收藏的 short_summary 可能只有 120 字，不能用它覆盖详情接口返回的完整简介。
+        summary: if incoming.summary.chars().count() > current.summary.chars().count() {
             incoming.summary
         } else {
             current.summary.clone()
@@ -215,6 +216,16 @@ pub struct CachedImageRecord {
 
 fn map_sqlite_err(err: rusqlite::Error) -> CoreError {
     CoreError::Storage(err.to_string())
+}
+
+fn queue_write_error(err: rusqlite::Error) -> CoreError {
+    match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ReadOnly) => CoreError::Storage("SQLITE_READONLY".into()),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CoreError::Storage("SQLITE_BUSY".into())
+        }
+        _ => map_sqlite_err(err),
+    }
 }
 
 fn is_fresh(updated_at: i64, now_ms: i64) -> bool {
@@ -469,9 +480,25 @@ where
 #[derive(Clone)]
 pub struct SqliteCache {
     conn: Arc<Mutex<Connection>>,
+    reopen_for_write: bool,
 }
 
 impl SqliteCache {
+    /// 仅供运行环境自检：不创建、迁移或提交用户数据库，不写入任何任务。
+    pub fn probe_queue_write(path: &Path) -> CoreResult<()> {
+        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(queue_write_error)?;
+        conn.busy_timeout(Duration::from_secs(2))
+            .map_err(queue_write_error)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(queue_write_error)?;
+        // 只检查实际队列表的写权限。即使出错，事务析构时也会回滚。
+        tx.execute("UPDATE collection_task_queue SET status = status WHERE 0", [])
+            .map_err(queue_write_error)?;
+        tx.rollback().map_err(queue_write_error)
+    }
+
     /// 打开或创建磁盘数据库（优先设置 `busy_timeout=5000`，按需切至 `WAL` 并在暂态失败时重试/降级，最后校验 Schema）。
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref();
@@ -491,6 +518,7 @@ impl SqliteCache {
         initialize_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reopen_for_write: true,
         })
     }
 
@@ -502,6 +530,7 @@ impl SqliteCache {
         initialize_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reopen_for_write: false,
         })
     }
 
@@ -512,7 +541,49 @@ impl SqliteCache {
         initialize_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reopen_for_write: false,
         })
+    }
+
+    /// Windows 上主库或 WAL 临时无法写入时，SQLite 可能静默降级只读，权限恢复后也不会自动升级。
+    /// 仅对自己打开的文件重试一次单条写入；不重建丢失的库，也不绕过显式只读设置。
+    pub(crate) fn execute_queue_write(
+        &self,
+        conn: &mut Connection,
+        write: impl Fn(&Connection) -> rusqlite::Result<usize>,
+    ) -> CoreResult<()> {
+        let err = match write(conn) {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        if err.sqlite_error_code() != Some(rusqlite::ErrorCode::ReadOnly)
+            || !self.reopen_for_write
+            || !conn.is_autocommit()
+            || conn
+                .pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))
+                .map_err(map_sqlite_err)?
+        {
+            return Err(queue_write_error(err));
+        }
+        let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+            return Err(queue_write_error(err));
+        };
+        let replacement = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(queue_write_error)?;
+        replacement
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(queue_write_error)?;
+        let mode: String = replacement
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .map_err(queue_write_error)?;
+        if mode.eq_ignore_ascii_case("wal") {
+            replacement
+                .pragma_update(None, "synchronous", "NORMAL")
+                .map_err(queue_write_error)?;
+        }
+        write(&replacement).map_err(queue_write_error)?;
+        *conn = replacement;
+        Ok(())
     }
 
     /// 在锁内执行底层 SQLite 操作（供同 crate 队列模块复用连接）。
@@ -1261,11 +1332,11 @@ impl SqliteCache {
             let Ok(payload) = serde_json::from_str::<T>(&raw) else {
                 return Ok(None);
             };
-            conn.execute(
+            // 访问时间只用于清理，不能因写入失败而丢弃可读的离线快照。
+            let _ = conn.execute(
                 "UPDATE cache_entries SET accessed_at = ?1 WHERE cache_key = ?2",
                 params![now_ms, cache_key],
-            )
-            .map_err(map_sqlite_err)?;
+            );
             Ok(Some(CachedValueEntry {
                 payload,
                 updated_at,
@@ -1380,7 +1451,7 @@ impl SqliteCache {
                 touched_keys.push(key.clone());
                 result.insert(key, payload);
             }
-            touch_cache_keys(conn, &touched_keys, now_ms)?;
+            let _ = touch_cache_keys(conn, &touched_keys, now_ms);
             Ok(result)
         })
     }
@@ -1427,7 +1498,7 @@ impl SqliteCache {
                 touched_keys.push(key.clone());
                 result.insert(key, payload);
             }
-            touch_cache_keys(conn, &touched_keys, now_ms)?;
+            let _ = touch_cache_keys(conn, &touched_keys, now_ms);
             Ok(result)
         })
     }
@@ -1527,11 +1598,11 @@ impl SqliteCache {
             if !is_fresh(updated_at, now_ms) {
                 return Ok(None);
             }
-            conn.execute(
+            // 访问时间仅用于清理；只读或写锁冲突不应让已查到的本地封面失效。
+            let _ = conn.execute(
                 "UPDATE image_cache SET accessed_at = ?1 WHERE remote_url = ?2",
                 params![now_ms, remote_url],
-            )
-            .map_err(map_sqlite_err)?;
+            );
             Ok(Some(CachedImageRecord {
                 remote_url: remote_url.to_string(),
                 local_path,
@@ -1638,6 +1709,25 @@ fn touch_cache_keys(conn: &Connection, keys: &[String], now_ms: i64) -> CoreResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_probe_never_creates_a_database_or_changes_pending_tasks() {
+        let path = std::env::temp_dir().join(format!("queue-probe-{}.db", std::process::id()));
+        assert!(!path.exists());
+        assert!(SqliteCache::probe_queue_write(&path).is_err());
+        assert!(!path.exists());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE collection_task_queue(status TEXT);
+             INSERT INTO collection_task_queue VALUES ('pending');
+             CREATE TRIGGER no_mutation BEFORE UPDATE ON collection_task_queue
+             BEGIN SELECT RAISE(ABORT, 'unexpected write'); END;",
+        ).unwrap();
+        SqliteCache::probe_queue_write(&path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn large_subject_cover_url_prefers_largest_valid_and_keeps_thumbnail_helper_small_first() {
