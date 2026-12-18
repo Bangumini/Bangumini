@@ -40,26 +40,30 @@
 
 ![screenshot](docs/image.png)
 
+## 安装与升级
+
+Bangumini 2.0 是基于 Rust / GPUI 的 Windows x64 原生应用，无需 WebView2。请从 [GitHub Releases](https://github.com/Bangumini/Bangumini/releases) 下载 NSIS 安装器或便携 ZIP。
+
+从 1.x 升级前，请退出旧版并备份 `%APPDATA%/com.bangumini.app` 和 `%LOCALAPPDATA%/com.bangumini.app`。原生版直接使用原来的 SQLite 数据库，并在首次启动时尝试导入旧设置和凭证。没有可用凭证时，按登录页提示重新登录即可。
+
+- **旧 MSI 版**：在 Windows「已安装的应用」中卸载旧版，卸载时保留用户数据，然后安装原生版。新版安装器不会自动卸载或覆盖仍登记在册的 MSI 安装。
+- **旧 NSIS 版**：退出旧版，手动运行新安装器并确认安装目录与旧版一致。首次切换到 2.0 时，不依赖旧版应用内自动更新。
+- **便携版**：退出旧版，用新 ZIP 中的 `Bangumini.exe` 和 `Bangumini.portable` 替换原目录中的对应文件。便携标记不会改变用户数据路径。
+
 ## 开发
 
-### 环境要求
+需要 Windows x64、[rustup](https://rustup.rs/) 和 [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/)（「使用 C++ 的桌面开发」及 Windows SDK）。从仓库根目录运行 Cargo，使用 `rust-toolchain.toml` 固定的工具链。不需要 Node.js、npm 或 Tauri CLI。
 
-- [Node.js](https://nodejs.org/) 22.12+
-- [Rust](https://www.rust-lang.org/) 1.88+（Windows 原生凭证库依赖）
-- Windows：需安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/)（勾选「使用 C++ 的桌面开发」工作负载）
-
-### 快速开始
-
-```bash
-# 安装前端依赖
-npm install
-
-# 启动开发服务器（热重载）
-npm run tauri dev
-
-# 构建生产版本
-npm run tauri build
+```sh
+cargo run --locked -p bangumini-app
+cargo test --locked --workspace -j 1
+cargo build --locked --release -j 1 -p bangumini-app
 ```
 
-`npm run tauri dev` 会同时启动 Vite 开发服务器和 Tauri 窗口，修改前端代码即时生效。
+Release 程序位于 `target/release/Bangumini.exe`。安装 PowerShell 7 和 NSIS（确保 `makensis` 在 PATH 中）后，从仓库根目录打包：
 
+```powershell
+pwsh -NoProfile -File ./packaging/package-release.ps1 -TargetDir ./target
+```
+
+本地打包不需要发布密钥，也不会创建 Release。正式更新包必须使用现有更新密钥签名并通过验签；发布标签必须与 Cargo 工作区版本一致。

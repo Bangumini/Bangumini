@@ -22,7 +22,7 @@ The entire app is designed for keyboard-only operation:
 
 | Key | Action |
 |-----|--------|
-| `Tab` | Switch sidebar tab |
+| `Tab` | Expand or collapse the sidebar |
 | `↑` `↓` | Move focus in list |
 | `←` `→` | Turn pages / switch weekday / adjust progress |
 | `Enter` | Open entry / confirm action |
@@ -36,25 +36,30 @@ The entire app is designed for keyboard-only operation:
 
 ![screenshot](image.png)
 
+## Installation and upgrades
+
+Bangumini 2.0 is a native Rust / GPUI app for Windows x64 and does not require WebView2. Get the NSIS installer or portable ZIP from [GitHub Releases](https://github.com/Bangumini/Bangumini/releases).
+
+Before upgrading from 1.x, exit the old app and back up `%APPDATA%/com.bangumini.app` and `%LOCALAPPDATA%/com.bangumini.app`. The native app opens the existing SQLite database in place and attempts to import legacy settings and credentials on first launch. Sign in again if no usable credentials are available.
+
+- **Old MSI installation:** Uninstall the old app through Windows Installed apps without removing user data, then install the native version. The native installer does not remove or overwrite a registered MSI installation.
+- **Old NSIS installation:** Exit the old app, run the new installer manually, and confirm that it targets the same directory. For the first upgrade to 2.0, do not rely on the old app’s built-in updater.
+- **Portable version:** Exit the old app and replace `Bangumini.exe` and `Bangumini.portable` in place with the files from the new ZIP. The marker does not change where user data is stored.
+
 ## Development
 
-### Prerequisites
+Use Windows x64, [rustup](https://rustup.rs/) and [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the Desktop development with C++ workload and Windows SDK. Run Cargo from the repository root to use the toolchain pinned in `rust-toolchain.toml`. Node.js, npm and the Tauri CLI are not required.
 
-- [Node.js](https://nodejs.org/) 18+
-- [Rust](https://www.rust-lang.org/) 1.70+
-- Windows: [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the "Desktop development with C++" workload
-
-### Quick Start
-
-```bash
-# Install frontend dependencies
-npm install
-
-# Start dev server with hot reload
-npm run tauri dev
-
-# Build for production
-npm run tauri build
+```sh
+cargo run --locked -p bangumini-app
+cargo test --locked --workspace -j 1
+cargo build --locked --release -j 1 -p bangumini-app
 ```
 
-`npm run tauri dev` launches both the Vite dev server and a Tauri window. Frontend changes are reflected instantly.
+The release executable is at `target/release/Bangumini.exe`. With PowerShell 7 and NSIS (`makensis`) on PATH, run the following from the repository root:
+
+```powershell
+pwsh -NoProfile -File ./packaging/package-release.ps1 -TargetDir ./target
+```
+
+Local packaging does not require a release key and does not create a GitHub Release. Official updates require verification with the existing update key, and release tags must match the Cargo workspace version.
