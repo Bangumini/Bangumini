@@ -951,6 +951,18 @@ fn clear_resolved_errors(
     }
 }
 
+fn cache_fallback_notice(
+    collections_using_cache: bool,
+    calendar_using_cache: bool,
+) -> Option<&'static str> {
+    match (collections_using_cache, calendar_using_cache) {
+        (true, true) => Some("收藏、日历加载失败，显示缓存数据"),
+        (true, false) => Some("收藏加载失败，显示缓存数据"),
+        (false, true) => Some("日历加载失败，显示缓存数据"),
+        (false, false) => None,
+    }
+}
+
 pub struct CollectionsPage {
     app_state: Entity<AppState>,
     model: CollectionsProjectionModel,
@@ -2450,14 +2462,10 @@ impl Render for CollectionsPage {
             format!("第 {page} / {total_pages} 页 · 共 {total_items} 条")
         };
 
-        let mut header_bar = h_flex()
-            .px_4()
-            .py_1p5()
+        let mut header_left = h_flex()
             .gap_2()
             .flex_shrink_0()
             .items_center()
-            .border_b_1()
-            .border_color(RaycastTokens::line())
             .child(
                 Label::new(header_text)
                     .text_xs()
@@ -2465,67 +2473,75 @@ impl Render for CollectionsPage {
             );
 
         if self.is_manual_syncing {
-            header_bar = header_bar.child(
+            header_left = header_left.child(
                 Label::new("同步中…")
                     .text_xs()
                     .text_color(RaycastTokens::accent()),
             );
         }
 
-        let mut list_items: Vec<AnyElement> = Vec::new();
-        if let Some(ref err) = self.collections_error {
-            if committed_for_scope.is_none() {
-                list_items.push(
-                    div()
-                        .px_1()
-                        .mb_2()
-                        .child(
-                            Label::new(format!("收藏加载出错: {err}"))
-                                .text_xs()
-                                .text_color(RaycastTokens::danger()),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                list_items.push(
-                    div()
-                        .px_1()
-                        .mb_2()
-                        .child(
-                            Label::new("收藏加载失败，显示缓存数据")
-                                .text_xs()
-                                .text_color(RaycastTokens::fg_tertiary()),
-                        )
-                        .into_any_element(),
-                );
-            }
+        let collections_using_cache =
+            self.collections_error.is_some() && committed_for_scope.is_some();
+        let calendar_using_cache = is_watching
+            && self.calendar_error.is_some()
+            && committed_for_scope.is_some_and(|c| !c.inputs.calendar.is_empty());
+
+        let mut header_bar = h_flex()
+            .px_4()
+            .py_1p5()
+            .gap_2()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(RaycastTokens::line())
+            .child(header_left);
+
+        if let Some(cache_notice) =
+            cache_fallback_notice(collections_using_cache, calendar_using_cache)
+        {
+            header_bar = header_bar.child(
+                div().min_w_0().overflow_hidden().child(
+                    Label::new(cache_notice)
+                        .text_xs()
+                        .text_color(RaycastTokens::fg_tertiary())
+                        .whitespace_nowrap()
+                        .truncate(),
+                ),
+            );
         }
-        if is_watching && let Some(ref err) = self.calendar_error {
-            if committed_for_scope.is_none_or(|c| c.inputs.calendar.is_empty()) {
-                list_items.push(
-                    div()
-                        .px_1()
-                        .mb_2()
-                        .child(
-                            Label::new(format!("日历加载出错: {err}"))
-                                .text_xs()
-                                .text_color(RaycastTokens::danger()),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                list_items.push(
-                    div()
-                        .px_1()
-                        .mb_2()
-                        .child(
-                            Label::new("日历加载失败，显示缓存数据")
-                                .text_xs()
-                                .text_color(RaycastTokens::fg_tertiary()),
-                        )
-                        .into_any_element(),
-                );
-            }
+
+        let mut list_items: Vec<AnyElement> = Vec::new();
+        if let Some(ref err) = self.collections_error
+            && !collections_using_cache
+        {
+            list_items.push(
+                div()
+                    .px_1()
+                    .mb_2()
+                    .child(
+                        Label::new(format!("收藏加载出错: {err}"))
+                            .text_xs()
+                            .text_color(RaycastTokens::danger()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if is_watching
+            && let Some(ref err) = self.calendar_error
+            && !calendar_using_cache
+        {
+            list_items.push(
+                div()
+                    .px_1()
+                    .mb_2()
+                    .child(
+                        Label::new(format!("日历加载出错: {err}"))
+                            .text_xs()
+                            .text_color(RaycastTokens::danger()),
+                    )
+                    .into_any_element(),
+            );
         }
         if is_committed_loading {
             list_items.push(
@@ -2795,6 +2811,23 @@ mod tests {
         assert!(collection.is_none() && calendar.is_some());
         clear_resolved_errors(&mut collection, &mut calendar, false, true);
         assert!(collection.is_none() && calendar.is_none());
+    }
+
+    #[test]
+    fn cache_fallback_notice_combines_active_sources() {
+        assert_eq!(cache_fallback_notice(false, false), None);
+        assert_eq!(
+            cache_fallback_notice(true, false),
+            Some("收藏加载失败，显示缓存数据")
+        );
+        assert_eq!(
+            cache_fallback_notice(false, true),
+            Some("日历加载失败，显示缓存数据")
+        );
+        assert_eq!(
+            cache_fallback_notice(true, true),
+            Some("收藏、日历加载失败，显示缓存数据")
+        );
     }
 
     #[test]
