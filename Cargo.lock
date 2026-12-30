@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "bangumini-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-channel",
  "bangumini-core",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "bangumini-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-channel",
  "aws-credential-types",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "bangumini-platform"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-channel",
  "bangumini-core",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "bangumini-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-channel",
  "bangumini-core",
