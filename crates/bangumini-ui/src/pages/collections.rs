@@ -19,11 +19,12 @@ use std::time::Duration;
 
 use bangumini_core::api::{AniListClient, BangumiClient, UserCollectionsParams};
 use bangumini_core::cache::{
-    AIRING_REFRESH_MIN_INTERVAL, CALENDAR_CACHE_KEY, CollectionPatch, SqliteCache,
-    apply_collection_patch, backfill_total_episodes_from_cache, current_time_ms,
-    diff_collection_list, get_airing_cache_key, get_collections_cache_key, get_episode_cache_key,
-    get_preferred_subject_cover_url, merge_concurrent_collection_changes, read_episode_schedule_cache,
-    should_refresh_airing_record, should_refresh_episode_record, write_airing_cache_record,
+    AIRING_REFRESH_MIN_INTERVAL, CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS, CALENDAR_CACHE_KEY,
+    CollectionPatch, SqliteCache, apply_collection_patch, backfill_total_episodes_from_cache,
+    current_time_ms, diff_collection_list, episode_schedule_max_age_ms, get_airing_cache_key,
+    get_collections_cache_key, get_episode_cache_key, get_preferred_subject_cover_url,
+    merge_concurrent_collection_changes, read_episode_schedule_cache, should_refresh_airing_record,
+    should_refresh_episode_record_with_max_age, write_airing_cache_record,
     write_episode_schedule_cache,
 };
 use bangumini_core::domain::airing_offset::{
@@ -72,6 +73,8 @@ use crate::theme::{RaycastTokens, hex};
 
 const LIMIT: usize = 20;
 const AIRING_REQUEST_DELAY_MS: u64 = 700;
+const EPISODE_REQUEST_DELAY_MS: u64 = 150;
+const EPISODE_FETCH_FAILURE_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const CLOCK_EPSILON_MS: i64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -817,9 +820,11 @@ pub fn load_offline_collections_snapshot(
             episodes.retain(|ep| ep.ep_type == 0);
             if !episodes.is_empty() {
                 episodes_map.insert(id, (episodes, checked_at));
-            } else if let Ok(Some(mut detail)) = db.read_cached_episodes(id) {
+            } else if let Ok(Some((mut detail, updated_at))) =
+                db.read_cached_episodes_with_updated_at(id)
+            {
                 detail.data.retain(|ep| ep.ep_type == 0);
-                episodes_map.insert(id, (detail.data, 0));
+                episodes_map.insert(id, (detail.data, updated_at));
             }
         }
     }
@@ -983,6 +988,7 @@ pub struct CollectionsPage {
     collections_error: Option<String>,
     calendar_error: Option<String>,
     in_flight_episode_ids: HashSet<u64>,
+    episode_fetch_failed_at: HashMap<u64, i64>,
     in_flight_airing_ids: HashSet<u64>,
     observed_subject_ids: HashSet<u64>,
     manual_sync_was_in_flight: bool,
@@ -1045,6 +1051,7 @@ impl CollectionsPage {
             collections_error: None,
             calendar_error: None,
             in_flight_episode_ids: HashSet::new(),
+            episode_fetch_failed_at: HashMap::new(),
             in_flight_airing_ids: HashSet::new(),
             observed_subject_ids: HashSet::new(),
             manual_sync_was_in_flight: false,
@@ -1142,6 +1149,7 @@ impl CollectionsPage {
             self.collections_error = None;
             self.calendar_error = None;
             self.in_flight_episode_ids.clear();
+            self.episode_fetch_failed_at.clear();
             self.in_flight_airing_ids.clear();
             self.observed_subject_ids.clear();
             self.page = 1;
@@ -1454,7 +1462,7 @@ impl CollectionsPage {
         scope_key: String,
         cx: &mut Context<Self>,
     ) {
-        let (client, db, runtime, stale_refresh, existing_mem, existing_cal) = {
+        let (client, db, runtime, stale_refresh, existing_mem, existing_cal, last_cal_fetched) = {
             let state = self.app_state.read(cx);
             (
                 state.session_client(),
@@ -1463,15 +1471,25 @@ impl CollectionsPage {
                 state.stale_refresh().clone(),
                 state.collections_memory().get(&collection_type.as_u8()).cloned(),
                 state.calendar_memory().cloned(),
+                state.last_calendar_fetched_at_ms(),
             )
         };
 
         let cache_key = get_collections_cache_key(collection_type, &username);
         let is_watching = collection_type == CollectionType::Doing;
+        let has_offline_cal = self
+            .model
+            .committed
+            .as_ref()
+            .is_some_and(|c| c.scope_key == scope_key && !c.inputs.calendar.is_empty());
+        let cal_fresh_enough = has_offline_cal
+            && last_cal_fetched > 0
+            && current_time_ms() - last_cal_fetched < CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS;
         let skip_col = existing_mem.is_some()
             || stale_refresh.has_cache_refresh_in_flight(&[cache_key.as_str()]);
         let skip_cal = !is_watching
             || existing_cal.is_some()
+            || cal_fresh_enough
             || stale_refresh.has_cache_refresh_in_flight(&[CALENDAR_CACHE_KEY]);
 
         if skip_col && skip_cal {
@@ -1745,43 +1763,136 @@ impl CollectionsPage {
             )
         };
 
-        // 1. BGM 剧集排期（30 分钟新鲜度：先读内存 episode_checked_at，未命中再在 Tokio 异步检查 SQLite）
-        let mut ep_ids_to_fetch = Vec::new();
+        // 1. BGM 剧集排期（在播/未开播 30 分钟，已明确完结旧番 7 天；先读内存 episode_checked_at，未命中再在 Tokio 异步检查 SQLite）
+        let airing_id_set: HashSet<u64> = selection.airing_ids.iter().copied().collect();
+        let total_ep_by_id: HashMap<u64, u32> = committed
+            .inputs
+            .collections
+            .iter()
+            .map(|c| {
+                let total = if c.subject.total_episodes > 0 {
+                    c.subject.total_episodes
+                } else {
+                    c.subject.eps
+                };
+                (c.subject_id, total)
+            })
+            .collect();
+
+        #[derive(Clone, Copy)]
+        struct EpisodeRefreshCandidate {
+            subject_id: u64,
+            known_total_ep: u32,
+            is_on_calendar: bool,
+            is_anilist_scheduled: bool,
+        }
+
+        let mut ep_candidates_to_fetch = Vec::new();
         {
             let state = self.app_state.read(cx);
             for id in selection.all_episode_ids {
                 if self.in_flight_episode_ids.contains(&id) {
                     continue;
                 }
-                if state.should_refresh_episode_schedule(id, now, ep_round_start) {
+                if ep_round_start == 0
+                    && self
+                        .episode_fetch_failed_at
+                        .get(&id)
+                        .is_some_and(|&failed_at| now - failed_at < EPISODE_FETCH_FAILURE_COOLDOWN_MS)
+                {
+                    continue;
+                }
+                let known_total_ep = total_ep_by_id.get(&id).copied().unwrap_or(0);
+                let is_on_calendar = airing_id_set.contains(&id);
+                let is_anilist_scheduled = matches!(
+                    self.model.known_airing_records.get(&id),
+                    Some(AiringCacheRecord::Scheduled { .. })
+                );
+                let known_eps = self
+                    .model
+                    .known_episodes
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let max_age_ms = episode_schedule_max_age_ms(
+                    known_eps,
+                    known_total_ep,
+                    is_on_calendar,
+                    is_anilist_scheduled,
+                    now,
+                );
+                if state.should_refresh_episode_schedule_with_max_age(
+                    id,
+                    now,
+                    ep_round_start,
+                    max_age_ms,
+                ) {
                     self.in_flight_episode_ids.insert(id);
-                    ep_ids_to_fetch.push(id);
+                    ep_candidates_to_fetch.push(EpisodeRefreshCandidate {
+                        subject_id: id,
+                        known_total_ep,
+                        is_on_calendar,
+                        is_anilist_scheduled,
+                    });
                 }
             }
         }
 
-        if !ep_ids_to_fetch.is_empty() {
+        if !ep_candidates_to_fetch.is_empty() {
             let scope_owned = scope_key.to_string();
             let app_fetch = self.app_state.clone();
             let bgm_ep = bangumi.clone();
             let db_ep_check = db.clone();
             let db_ep_write = db.clone();
             let rt_ep = runtime.clone();
-            let fetched_ids_for_cleanup = ep_ids_to_fetch.clone();
+            let fetched_ids_for_cleanup: Vec<u64> =
+                ep_candidates_to_fetch.iter().map(|c| c.subject_id).collect();
 
             cx.spawn(async move |weak, cx| {
                 let (mut results, stale_ids) = rt_ep
                     .spawn(async move {
                         let mut fresh = Vec::new();
                         let mut stale = Vec::new();
-                        for id in ep_ids_to_fetch {
-                            let cached_rec = read_episode_schedule_cache(&db_ep_check, id)
-                                .ok()
-                                .flatten();
-                            if !should_refresh_episode_record(
+                        for candidate in ep_candidates_to_fetch {
+                            let id = candidate.subject_id;
+                            let mut cached_rec =
+                                read_episode_schedule_cache(&db_ep_check, id).ok().flatten();
+                            // 复用详情页刚刚写入的 subject_cache_entries(episodes)，避免切回收藏页后重复拉取
+                            if let Ok(Some((detail, detail_updated_at))) =
+                                db_ep_check.read_cached_episodes_with_updated_at(id)
+                            {
+                                let detail_newer = cached_rec
+                                    .as_ref()
+                                    .is_none_or(|rec| detail_updated_at > rec.checked_at);
+                                if detail_newer {
+                                    let main_eps: Vec<Episode> = detail
+                                        .data
+                                        .into_iter()
+                                        .filter(|e| e.ep_type == 0)
+                                        .collect();
+                                    let rec = EpisodeScheduleCache {
+                                        episodes: main_eps,
+                                        checked_at: detail_updated_at,
+                                    };
+                                    let _ = write_episode_schedule_cache(&db_ep_check, id, &rec);
+                                    cached_rec = Some(rec);
+                                }
+                            }
+                            let max_age_ms = match cached_rec.as_ref() {
+                                Some(rec) => episode_schedule_max_age_ms(
+                                    &rec.episodes,
+                                    candidate.known_total_ep,
+                                    candidate.is_on_calendar,
+                                    candidate.is_anilist_scheduled,
+                                    now,
+                                ),
+                                None => bangumini_core::cache::EPISODES_CACHE_MAX_AGE,
+                            };
+                            if !should_refresh_episode_record_with_max_age(
                                 cached_rec.as_ref(),
                                 now,
                                 ep_round_start,
+                                max_age_ms,
                             ) && let Some(rec) = cached_rec
                             {
                                 let main_eps: Vec<Episode> =
@@ -1797,12 +1908,20 @@ impl CollectionsPage {
                     .unwrap_or_default();
 
                 let had_stale = !stale_ids.is_empty();
+                let mut failed_ids = Vec::new();
                 if had_stale {
                     let _ = app_fetch.update(cx, |s, cx| s.begin_fetch("剧集", cx));
-                    let net_results = rt_ep
+                    let (net_results, net_failed) = rt_ep
                         .spawn(async move {
                             let mut out = Vec::with_capacity(stale_ids.len());
-                            for id in stale_ids {
+                            let mut failed = Vec::new();
+                            for (idx, id) in stale_ids.into_iter().enumerate() {
+                                if idx > 0 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        EPISODE_REQUEST_DELAY_MS,
+                                    ))
+                                    .await;
+                                }
                                 if let Ok(paged) = bgm_ep.get_episodes(id).await {
                                     let main_eps: Vec<Episode> = paged
                                         .data
@@ -1816,25 +1935,35 @@ impl CollectionsPage {
                                     };
                                     let _ = write_episode_schedule_cache(&db_ep_write, id, &rec);
                                     out.push((id, main_eps, checked_at));
+                                } else {
+                                    failed.push(id);
                                 }
                             }
-                            out
+                            (out, failed)
                         })
                         .await
                         .unwrap_or_default();
                     let _ = app_fetch.update(cx, |s, cx| s.end_fetch("剧集", cx));
                     results.extend(net_results);
+                    failed_ids = net_failed;
                 }
 
                 let _ = weak.update(cx, |this, cx| {
+                    let finish_now = current_time_ms();
                     for id in fetched_ids_for_cleanup {
                         this.in_flight_episode_ids.remove(&id);
+                    }
+                    for id in failed_ids {
+                        this.episode_fetch_failed_at.insert(id, finish_now);
                     }
                     if !results.is_empty() {
                         let checked_updates: Vec<(u64, u64)> = results
                             .iter()
                             .map(|(id, _, checked_at)| (*id, (*checked_at).max(0) as u64))
                             .collect();
+                        for &(id, _) in &checked_updates {
+                            this.episode_fetch_failed_at.remove(&id);
+                        }
                         let _ = this.app_state.update(cx, |s, _| {
                             for (id, ts) in checked_updates {
                                 s.set_episode_checked_at(id, ts);
@@ -3512,5 +3641,37 @@ mod tests {
             false,
         ));
         assert_eq!(model.committed_rev, committed_rev);
+    }
+
+    #[test]
+    fn offline_snapshot_reuses_detail_episodes_with_real_updated_at() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let key = get_collections_cache_key(CollectionType::Doing, "fixture");
+        let page = PagedResponse {
+            data: vec![make_collection(42, 1)],
+            total: 1,
+            limit: 1,
+            offset: 0,
+        };
+        db.write_cached_value(&key, &page).unwrap();
+        db.write_cached_episodes(
+            42,
+            &PagedResponse {
+                data: make_episodes_1_to_3(),
+                total: 3,
+                limit: 100,
+                offset: 0,
+            },
+        )
+        .unwrap();
+
+        let (_, _, _, episodes, _) =
+            load_offline_collections_snapshot(&db, "fixture", CollectionType::Doing, &[]);
+        let (eps, checked_at) = episodes.get(&42).expect("detail episodes should be reused");
+        assert_eq!(eps.len(), 3);
+        assert!(
+            *checked_at > 0,
+            "reused detail episodes should keep real updated_at timestamp instead of 0"
+        );
     }
 }

@@ -19,15 +19,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_channel::{Receiver, Sender};
 use bangumini_core::api::{
-    AniListClient, BangumiApiError, BangumiClient, DEFAULT_APP_VERSION, ProxyHolder,
-    SearchSubjectsParams, UserCollectionsParams,
+    AniListClient, BangumiApiError, BangumiClient, BangumiRequestLimiter, DEFAULT_APP_VERSION,
+    ProxyHolder, SearchSubjectsParams, UserCollectionsParams,
 };
 use bangumini_core::auth::{AuthDiagnosticsLogger, AuthEvent, AuthSessionManager};
 use bangumini_core::cache::{
-    AutoRefreshGate, AutoRefreshLifecycle, CALENDAR_CACHE_KEY, CollectionsRefreshResult,
-    CollectionsRefreshToast, CollectionsRefreshTrigger, EPISODES_CACHE_MAX_AGE, ForceWindow,
-    SqliteCache, StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms,
-    diff_calendar, diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
+    AutoRefreshGate, AutoRefreshLifecycle, CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS,
+    CALENDAR_CACHE_KEY, CollectionsRefreshResult, CollectionsRefreshToast,
+    CollectionsRefreshTrigger, EPISODES_CACHE_MAX_AGE, ForceWindow, SqliteCache,
+    StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms, diff_calendar,
+    diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
     get_episode_cache_key, get_preferred_subject_cover_url,
 };
 use bangumini_core::config::{
@@ -414,6 +415,7 @@ pub struct AppState {
     synced_collections_cache: Arc<StdMutex<HashMap<u64, UserCollection>>>,
     collections_memory: HashMap<u8, PagedResponse<UserCollection>>,
     calendar_memory: Option<Vec<CalendarItem>>,
+    last_calendar_fetched_at_ms: i64,
     airing_memory: HashMap<u64, AiringCacheRecord>,
     auto_refresh_lifecycle: AutoRefreshLifecycle,
     auto_refresh_gate: AutoRefreshGate,
@@ -651,14 +653,18 @@ impl AppState {
         );
         let oauth_server = Arc::new(OAuthServer::new(proxy_holder.clone(), diagnostics.clone()));
 
-        let bangumi_client = Arc::new(BangumiClient::new(
-            proxy_holder.clone(),
-            Arc::new(auth_manager.clone()),
-        ));
-        let bangumi_public_client = Arc::new(BangumiClient::new(
-            proxy_holder.clone(),
-            Arc::new(bangumini_core::api::NoAuthProvider),
-        ));
+        let bangumi_limiter = Arc::new(BangumiRequestLimiter::default());
+        let bangumi_client = Arc::new(
+            BangumiClient::new(proxy_holder.clone(), Arc::new(auth_manager.clone()))
+                .with_limiter(bangumi_limiter.clone()),
+        );
+        let bangumi_public_client = Arc::new(
+            BangumiClient::new(
+                proxy_holder.clone(),
+                Arc::new(bangumini_core::api::NoAuthProvider),
+            )
+            .with_limiter(bangumi_limiter),
+        );
         let anilist_client = Arc::new(AniListClient::new(proxy_holder.clone()));
 
         let (signal_tx, signal_rx) = async_channel::unbounded::<AppSignal>();
@@ -772,6 +778,7 @@ impl AppState {
             synced_collections_cache,
             collections_memory: HashMap::new(),
             calendar_memory: None,
+            last_calendar_fetched_at_ms: 0,
             airing_memory: HashMap::new(),
             auto_refresh_lifecycle,
             auto_refresh_gate,
@@ -993,8 +1000,15 @@ impl AppState {
 
         cx.spawn(async move |weak, cx| {
             // 1. WebView2 localStorage 一次性无感迁移 + AuthSessionManager 初始化 + 过期缓存清理 + 异步预热内存缓存
-            let (migration, auth_res, expired_paths, preload, preloaded_cols, preloaded_eps) =
-                runtime
+            let (
+                migration,
+                auth_res,
+                expired_paths,
+                preload,
+                preloaded_cols,
+                preloaded_eps,
+                preloaded_cal_updated_at,
+            ) = runtime
                     .spawn(async move {
                         let migration = migrate_from_webview2(
                             &paths.webview2_migration_paths(),
@@ -1049,6 +1063,14 @@ impl AppState {
                         } else {
                             (Vec::new(), Vec::new())
                         };
+                        let preloaded_cal_updated_at = db
+                            .read_cached_value_entry_allow_stale::<Vec<CalendarItem>>(
+                                CALENDAR_CACHE_KEY,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|e| e.updated_at)
+                            .unwrap_or(0);
 
                         (
                             migration,
@@ -1057,6 +1079,7 @@ impl AppState {
                             (preload.revision, preload_uname),
                             preloaded_cols,
                             preloaded_eps,
+                            preloaded_cal_updated_at,
                         )
                     })
                     .await
@@ -1071,6 +1094,7 @@ impl AppState {
                             (0, String::new()),
                             Vec::new(),
                             Vec::new(),
+                            0,
                         )
                     });
             let _ = expired_paths;
@@ -1092,6 +1116,9 @@ impl AppState {
 
                 let _ = auth_res;
                 this.auth_loading = false;
+                if preloaded_cal_updated_at > this.last_calendar_fetched_at_ms {
+                    this.last_calendar_fetched_at_ms = preloaded_cal_updated_at;
+                }
                 this.reconcile_account(cx);
                 if this.account_is_current(preload.0, &preload.1) && !preload.1.is_empty() {
                     this.apply_hydrated_caches(&preloaded_cols, &preloaded_eps);
@@ -2142,6 +2169,12 @@ impl AppState {
         let worker = self.task_worker.clone();
         let baseline = self.collections_memory.get(&collection_type.as_u8()).cloned();
         let baseline_calendar = self.calendar_memory.clone();
+        let calendar_due_for_auto = baseline_calendar.is_none()
+            || current_time_ms() - self.last_calendar_fetched_at_ms
+                >= CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS;
+        let should_fetch_calendar = include_schedule
+            && collection_type == CollectionType::Doing
+            && (trigger == CollectionsRefreshTrigger::Manual || calendar_due_for_auto);
         let stale = self.stale_refresh.clone();
         let gate = self.auto_refresh_gate.clone();
         let runtime = self.runtime.clone();
@@ -2151,10 +2184,10 @@ impl AppState {
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
-            let (result, next_page, next_cal) = runtime
+            let (result, next_page, next_cal, cal_fetched_ok) = runtime
                 .spawn(async move {
                     let _col_guard = stale.begin_cache_refresh(cache_key.clone());
-                    let include_calendar = include_schedule && collection_type == CollectionType::Doing;
+                    let include_calendar = should_fetch_calendar;
                     let _cal_guard = include_calendar
                         .then(|| stale.begin_cache_refresh(CALENDAR_CACHE_KEY));
 
@@ -2168,7 +2201,7 @@ impl AppState {
 
                     if trigger == CollectionsRefreshTrigger::Auto && !tasks.is_empty() {
                         gate.end();
-                        return (out, None, None);
+                        return (out, None, None, false);
                     }
 
                     let col_fut = async {
@@ -2257,12 +2290,14 @@ impl AppState {
                     let cal_fut = async {
                         let mut cal_failed = false;
                         let mut cal_changed = false;
+                        let mut cal_ok = false;
                         let mut next_cal: Option<Vec<CalendarItem>> = None;
                         if !include_calendar {
-                            return (cal_failed, cal_changed, next_cal);
+                            return (cal_failed, cal_changed, cal_ok, next_cal);
                         }
                         match client.get_calendar().await {
                             Ok(incoming) => {
+                                cal_ok = true;
                                 let diff = diff_calendar(baseline_calendar.as_deref(), &incoming);
                                 if diff.changed {
                                     cal_changed = true;
@@ -2279,12 +2314,12 @@ impl AppState {
                                 cal_failed = true;
                             }
                         }
-                        (cal_failed, cal_changed, next_cal)
+                        (cal_failed, cal_changed, cal_ok, next_cal)
                     };
 
                     let (
                         (col_failed, changed_cnt, added_cnt, removed_cnt, updated_page),
-                        (cal_failed, cal_changed, updated_cal),
+                        (cal_failed, cal_changed, cal_ok, updated_cal),
                     ) = tokio::join!(col_fut, cal_fut);
                     if col_failed {
                         out.failed.push("收藏".to_string());
@@ -2309,7 +2344,7 @@ impl AppState {
                             duration_ms: None,
                         });
                     }
-                    (out, updated_page, updated_cal)
+                    (out, updated_page, updated_cal, cal_ok)
                 })
                 .await
                 .unwrap_or_default();
@@ -2328,6 +2363,9 @@ impl AppState {
                         .insert(collection_type.as_u8(), landed_at);
                     this.collections_memory.insert(collection_type.as_u8(), page);
                     this.rebuild_collection_status_map();
+                }
+                if cal_fetched_ok {
+                    this.last_calendar_fetched_at_ms = landed_at;
                 }
                 if let Some(cal) = next_cal {
                     this.absorb_calendar_items(&cal);
@@ -2368,9 +2406,20 @@ impl AppState {
         self.calendar_memory.as_ref()
     }
 
+    pub fn last_calendar_fetched_at_ms(&self) -> i64 {
+        self.last_calendar_fetched_at_ms
+    }
+
+    pub fn mark_calendar_fetched(&mut self, ts_ms: i64) {
+        if ts_ms > self.last_calendar_fetched_at_ms {
+            self.last_calendar_fetched_at_ms = ts_ms;
+        }
+    }
+
     pub fn set_calendar_memory(&mut self, cal: Vec<CalendarItem>, cx: &mut Context<Self>) {
         self.absorb_calendar_items(&cal);
         self.calendar_memory = Some(cal);
+        self.mark_calendar_fetched(current_time_ms());
         cx.notify();
     }
 
@@ -2709,12 +2758,13 @@ impl AppState {
         self.episode_checked_at.insert(subject_id, checked_at_ms);
     }
 
-    /// 基于内存 `episode_checked_at` 判断是否需要刷新剧集排期（零 UI 线程 SQLite 查询）。
-    pub fn should_refresh_episode_schedule(
+    /// 基于内存 `episode_checked_at` 与自定义新鲜度窗口判断是否需要刷新剧集排期（零 UI 线程 SQLite 查询）。
+    pub fn should_refresh_episode_schedule_with_max_age(
         &self,
         subject_id: u64,
         now_ms: i64,
         round_start: i64,
+        max_age_ms: i64,
     ) -> bool {
         let Some(&checked_at_u64) = self.episode_checked_at.get(&subject_id) else {
             return true;
@@ -2723,8 +2773,23 @@ impl AppState {
         if round_start > 0 {
             checked_at < round_start
         } else {
-            now_ms - checked_at > EPISODES_CACHE_MAX_AGE
+            now_ms - checked_at > max_age_ms
         }
+    }
+
+    /// 基于内存 `episode_checked_at` 判断是否需要刷新剧集排期（零 UI 线程 SQLite 查询）。
+    pub fn should_refresh_episode_schedule(
+        &self,
+        subject_id: u64,
+        now_ms: i64,
+        round_start: i64,
+    ) -> bool {
+        self.should_refresh_episode_schedule_with_max_age(
+            subject_id,
+            now_ms,
+            round_start,
+            EPISODES_CACHE_MAX_AGE,
+        )
     }
 
     fn seed_subject_cover_url(&mut self, subject_id: u64, url: Option<String>) {
@@ -2985,14 +3050,18 @@ impl AppState {
             proxy_holder.clone(),
         );
         let oauth_server = Arc::new(OAuthServer::new(proxy_holder.clone(), diagnostics));
-        let bangumi_client = Arc::new(BangumiClient::new(
-            proxy_holder.clone(),
-            Arc::new(auth_manager.clone()),
-        ));
-        let bangumi_public_client = Arc::new(BangumiClient::new(
-            proxy_holder.clone(),
-            Arc::new(bangumini_core::api::NoAuthProvider),
-        ));
+        let bangumi_limiter = Arc::new(BangumiRequestLimiter::default());
+        let bangumi_client = Arc::new(
+            BangumiClient::new(proxy_holder.clone(), Arc::new(auth_manager.clone()))
+                .with_limiter(bangumi_limiter.clone()),
+        );
+        let bangumi_public_client = Arc::new(
+            BangumiClient::new(
+                proxy_holder.clone(),
+                Arc::new(bangumini_core::api::NoAuthProvider),
+            )
+            .with_limiter(bangumi_limiter),
+        );
         let anilist_client = Arc::new(AniListClient::new(proxy_holder.clone()));
         let (signal_tx, _signal_rx) = async_channel::unbounded::<AppSignal>();
         let synced_collections_cache = Arc::new(StdMutex::new(HashMap::new()));
@@ -3060,6 +3129,7 @@ impl AppState {
             synced_collections_cache,
             collections_memory: HashMap::new(),
             calendar_memory: None,
+            last_calendar_fetched_at_ms: 0,
             airing_memory: HashMap::new(),
             auto_refresh_lifecycle: AutoRefreshLifecycle::new(),
             auto_refresh_gate: AutoRefreshGate::default(),

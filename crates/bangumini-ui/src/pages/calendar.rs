@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use bangumini_core::cache::{
-    CALENDAR_CACHE_KEY, current_time_ms, get_preferred_subject_cover_url,
+    CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS, CALENDAR_CACHE_KEY, current_time_ms,
+    get_preferred_subject_cover_url,
 };
 use bangumini_core::domain::airing_offset::{AiringOffsets, apply_calendar_airing_offsets};
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
@@ -36,7 +37,7 @@ use crate::keymap::{
 };
 use crate::theme::{RADIUS_ROW, RaycastTokens};
 
-const CALENDAR_STALE_TIME_MS: i64 = 30_000;
+const CALENDAR_STALE_TIME_MS: i64 = CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS;
 
 /// 周一..周日短标签。
 const WEEKDAY_SHORT: [(u8, &str); 7] = [
@@ -407,14 +408,19 @@ impl CalendarPage {
     fn ensure_calendar_loaded(&mut self, cx: &mut Context<Self>) {
         let now = current_time_ms();
 
-        if self.raw_calendar.is_none()
-            && let Some(mem_cal) = self.app_state.read(cx).calendar_memory().cloned()
-        {
-            self.set_raw_calendar(mem_cal);
-        }
+        let shared_last_fetched = {
+            let state = self.app_state.read(cx);
+            if self.raw_calendar.is_none()
+                && let Some(mem_cal) = state.calendar_memory().cloned()
+            {
+                self.set_raw_calendar(mem_cal);
+            }
+            state.last_calendar_fetched_at_ms()
+        };
 
+        let last_fetched = self.last_fetched_at_ms.max(shared_last_fetched);
         let should_refresh =
-            self.raw_calendar.is_none() || (now - self.last_fetched_at_ms >= CALENDAR_STALE_TIME_MS);
+            self.raw_calendar.is_none() || (now - last_fetched >= CALENDAR_STALE_TIME_MS);
         if should_refresh && !self.fetch_in_flight {
             self.fetch_calendar_background(cx);
         }
@@ -510,12 +516,19 @@ impl CalendarPage {
                             this.set_raw_calendar(data.clone());
                         }
                         // 即使与磁盘快照相同，首次网络成功也要通知收藏页；离线回退不算成功。
-                        if from_network && (changed || this.app_state.read(cx).calendar_memory().is_none()) {
-                            this.app_state.update(cx, |s, cx| {
-                                s.set_calendar_memory(data, cx);
-                            });
-                            if this.last_route == Route::Calendar {
-                                should_notify = false;
+                        if from_network {
+                            if changed || this.app_state.read(cx).calendar_memory().is_none() {
+                                this.app_state.update(cx, |s, cx| {
+                                    s.set_calendar_memory(data, cx);
+                                });
+                                if this.last_route == Route::Calendar {
+                                    should_notify = false;
+                                }
+                            } else {
+                                let fetched_at = this.last_fetched_at_ms;
+                                this.app_state.update(cx, |s, _| {
+                                    s.mark_calendar_fetched(fetched_at);
+                                });
                             }
                         }
                     }

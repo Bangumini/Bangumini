@@ -510,6 +510,68 @@ mod tests {
         assert!(!should_refresh_episode_record(Some(&ep_rec), NOW, 0));
         assert!(should_refresh_episode_record(Some(&ep_rec), NOW + 1, 0));
 
+        // 5b. Finished old anime uses extended 7d TTL unless on calendar / AniList scheduled / forced
+        let old_ep = Episode {
+            id: 1,
+            ep_type: 0,
+            sort: 1.0,
+            ep: 1.0,
+            airdate: "2024-01-01".to_string(),
+            ..Default::default()
+        };
+        assert!(is_episode_schedule_finished(
+            std::slice::from_ref(&old_ep),
+            1,
+            false,
+            false,
+            NOW,
+        ));
+        assert!(!is_episode_schedule_finished(
+            std::slice::from_ref(&old_ep),
+            1,
+            true,
+            false,
+            NOW,
+        ));
+        assert!(!is_episode_schedule_finished(
+            std::slice::from_ref(&old_ep),
+            1,
+            false,
+            true,
+            NOW,
+        ));
+        assert!(!is_episode_schedule_finished(
+            std::slice::from_ref(&old_ep),
+            12,
+            false,
+            false,
+            NOW,
+        ));
+        let finished_age = episode_schedule_max_age_ms(
+            std::slice::from_ref(&old_ep),
+            1,
+            false,
+            false,
+            NOW,
+        );
+        assert_eq!(finished_age, EPISODES_FINISHED_CACHE_MAX_AGE);
+        let finished_rec = EpisodeScheduleCache {
+            episodes: vec![old_ep],
+            checked_at: NOW - EPISODES_CACHE_MAX_AGE - 60_000,
+        };
+        assert!(!should_refresh_episode_record_with_max_age(
+            Some(&finished_rec),
+            NOW,
+            0,
+            finished_age,
+        ));
+        assert!(should_refresh_episode_record_with_max_age(
+            Some(&finished_rec),
+            NOW,
+            NOW,
+            finished_age,
+        ));
+
         // 6. Real force windows across delayed batch
         let airing_win = ForceWindow::default();
         let ep_win = ForceWindow::default();

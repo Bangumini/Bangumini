@@ -1,11 +1,13 @@
 //! Bangumi REST API 客户端（1:1 对齐 `shared/api/client.ts`）。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::models::{
     CalendarItem, CollectionType, Episode, PagedResponse, RelatedCharacter, RelatedPerson,
@@ -19,6 +21,70 @@ pub const BANGUMI_API_BASE_URL: &str = "https://api.bgm.tv";
 pub const BANGUMI_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const BANGUMI_MAX_ATTEMPTS: usize = 3;
 pub const BANGUMI_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+pub const BANGUMI_MAX_CONCURRENT_REQUESTS: usize = 4;
+pub const BANGUMI_RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(30);
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// 全应用共享的 Bangumi 请求并发闸门与 429 冷却协调器。
+#[derive(Debug)]
+pub struct BangumiRequestLimiter {
+    semaphore: Semaphore,
+    cooldown_until_ms: AtomicI64,
+}
+
+impl Default for BangumiRequestLimiter {
+    fn default() -> Self {
+        Self::new(BANGUMI_MAX_CONCURRENT_REQUESTS)
+    }
+}
+
+impl BangumiRequestLimiter {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            semaphore: Semaphore::new(max_concurrent.max(1)),
+            cooldown_until_ms: AtomicI64::new(0),
+        }
+    }
+
+    /// 收到 429 时推进共享冷却截止时间，避免其他并发请求继续撞限流。
+    pub fn record_rate_limit_cooldown(&self, delay: Duration) {
+        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        if delay_ms <= 0 {
+            return;
+        }
+        let target = now_unix_ms().saturating_add(delay_ms);
+        self.cooldown_until_ms.fetch_max(target, Ordering::SeqCst);
+    }
+
+    /// 等待共享 429 冷却结束后获取一个并发许可。
+    pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, BangumiApiError> {
+        loop {
+            let until = self.cooldown_until_ms.load(Ordering::SeqCst);
+            let remaining = until.saturating_sub(now_unix_ms());
+            if remaining > 0 {
+                tokio::time::sleep(Duration::from_millis(remaining as u64)).await;
+                continue;
+            }
+            let permit = self
+                .semaphore
+                .acquire()
+                .await
+                .map_err(|_| BangumiApiError::Network("request limiter closed".to_string()))?;
+            let until_after = self.cooldown_until_ms.load(Ordering::SeqCst);
+            if until_after > now_unix_ms() {
+                drop(permit);
+                continue;
+            }
+            return Ok(permit);
+        }
+    }
+}
 
 /// Bangumi REST 客户端错误类型。
 #[derive(Debug, Error)]
@@ -150,7 +216,7 @@ enum ClientSource {
     Fixed(Client),
 }
 
-/// Bangumi REST API 客户端（15s 超时、3 次指数退避、401 单飞刷新后重试 1 次）。
+/// Bangumi REST API 客户端（15s 超时、3 次指数退避、429 限流退避、全局并发闸门、401 单飞刷新后重试 1 次）。
 #[derive(Clone)]
 pub struct BangumiClient {
     base_url: String,
@@ -160,6 +226,7 @@ pub struct BangumiClient {
     retry_base_delay: Duration,
     client_source: ClientSource,
     auth: Arc<dyn AuthTokenProvider>,
+    limiter: Arc<BangumiRequestLimiter>,
 }
 
 impl BangumiClient {
@@ -172,6 +239,7 @@ impl BangumiClient {
             retry_base_delay: BANGUMI_RETRY_BASE_DELAY,
             client_source: ClientSource::ProxyHolder(proxy_holder),
             auth,
+            limiter: Arc::new(BangumiRequestLimiter::default()),
         }
     }
 
@@ -184,7 +252,22 @@ impl BangumiClient {
             retry_base_delay: BANGUMI_RETRY_BASE_DELAY,
             client_source: ClientSource::Fixed(client),
             auth,
+            limiter: Arc::new(BangumiRequestLimiter::default()),
         }
+    }
+
+    pub fn with_limiter(mut self, limiter: Arc<BangumiRequestLimiter>) -> Self {
+        self.limiter = limiter;
+        self
+    }
+
+    pub fn with_max_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.limiter = Arc::new(BangumiRequestLimiter::new(max_concurrent));
+        self
+    }
+
+    pub fn limiter(&self) -> &Arc<BangumiRequestLimiter> {
+        &self.limiter
     }
 
     pub fn with_auth(mut self, auth: Arc<dyn AuthTokenProvider>) -> Self {
@@ -220,6 +303,22 @@ impl BangumiClient {
         }
     }
 
+    fn backoff_delay(&self, attempt: usize) -> Duration {
+        self.retry_base_delay
+            .saturating_mul(1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX))
+    }
+
+    fn rate_limit_delay(&self, retry_after_header: Option<&str>, attempt: usize) -> Duration {
+        if let Some(raw) = retry_after_header
+            && let Ok(seconds) = raw.trim().parse::<f64>()
+            && seconds.is_finite()
+            && seconds > 0.0
+        {
+            return Duration::from_secs_f64(seconds).min(BANGUMI_RATE_LIMIT_MAX_DELAY);
+        }
+        self.backoff_delay(attempt).min(BANGUMI_RATE_LIMIT_MAX_DELAY)
+    }
+
     async fn send_with_retry(
         &self,
         method: Method,
@@ -231,6 +330,9 @@ impl BangumiClient {
 
         for attempt in 0..self.max_attempts {
             self.auth.check_session()?;
+            let permit = self.limiter.acquire().await?;
+            self.auth.check_session()?;
+
             let attempt_fut = async {
                 let mut req = client
                     .request(method.clone(), url)
@@ -246,12 +348,35 @@ impl BangumiClient {
                 }
                 let res = req.send().await?;
                 let status = res.status();
+                let retry_after = res
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let text = res.text().await?;
-                Ok::<(StatusCode, String), reqwest::Error>((status, text))
+                Ok::<(StatusCode, Option<String>, String), reqwest::Error>((
+                    status,
+                    retry_after,
+                    text,
+                ))
             };
 
-            match tokio::time::timeout(self.timeout, attempt_fut).await {
-                Ok(Ok(ok)) => return Ok(ok),
+            let outcome = tokio::time::timeout(self.timeout, attempt_fut).await;
+            drop(permit);
+
+            match outcome {
+                Ok(Ok((StatusCode::TOO_MANY_REQUESTS, retry_after, text))) => {
+                    let delay = self.rate_limit_delay(retry_after.as_deref(), attempt);
+                    self.limiter.record_rate_limit_cooldown(delay);
+                    if attempt + 1 >= self.max_attempts {
+                        return Ok((StatusCode::TOO_MANY_REQUESTS, text));
+                    }
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                Ok(Ok((status, _, text))) => return Ok((status, text)),
                 Ok(Err(err)) => {
                     if attempt + 1 >= self.max_attempts {
                         return Err(BangumiApiError::Network(err.to_string()));
@@ -267,9 +392,7 @@ impl BangumiClient {
                 }
             }
 
-            let delay = self
-                .retry_base_delay
-                .saturating_mul(1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX));
+            let delay = self.backoff_delay(attempt);
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -906,6 +1029,101 @@ mod tests {
         assert_eq!(
             reqs[10].request_line,
             "PATCH /v0/users/-/collections/10/episodes HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_http_429_respecting_retry_after_and_fails_after_exhaustion() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                attempts_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.01\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                };
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = test_client(format!("http://{addr}"), Arc::new(NoAuthProvider));
+        let cal = client.get_calendar().await.unwrap();
+        assert!(cal.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+
+        // 连续 429 耗尽重试次数后返回 Http { status: 429 }
+        let (base_url2, server2) = spawn_mock_server(vec![
+            Some((429, "limit-1")),
+            Some((429, "limit-2")),
+            Some((429, "limit-3")),
+        ])
+        .await;
+        let client2 = test_client(base_url2, Arc::new(NoAuthProvider));
+        let err = client2.get_calendar().await.unwrap_err();
+        assert_eq!(err.to_string(), "Bangumi API error 429: limit-3");
+        assert_eq!(server2.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn enforces_global_concurrency_limit_across_shared_clients() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_srv = active.clone();
+        let peak_srv = peak.clone();
+
+        let server = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let a = active_srv.clone();
+                let p = peak_srv.clone();
+                handles.push(tokio::spawn(async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        let limiter = Arc::new(BangumiRequestLimiter::new(2));
+        let base_url = format!("http://{addr}");
+        let c1 = test_client(base_url.clone(), Arc::new(NoAuthProvider)).with_limiter(limiter.clone());
+        let c2 = test_client(base_url, Arc::new(NoAuthProvider)).with_limiter(limiter);
+
+        let mut req_handles = Vec::new();
+        for idx in 0..6 {
+            let client = if idx % 2 == 0 { c1.clone() } else { c2.clone() };
+            req_handles.push(tokio::spawn(async move { client.get_calendar().await }));
+        }
+        for h in req_handles {
+            assert!(h.await.unwrap().is_ok());
+        }
+        server.await.unwrap();
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "peak concurrency {} exceeded limit 2",
+            peak.load(Ordering::SeqCst)
         );
     }
 }

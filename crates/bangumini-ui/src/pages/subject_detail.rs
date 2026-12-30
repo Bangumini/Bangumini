@@ -16,15 +16,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bangumini_core::api::{BangumiApiError, BangumiClient};
 use bangumini_core::cache::{
     CollectionPatch, SqliteCache, apply_collection_patch, current_time_ms,
-    get_large_subject_cover_url, is_useful_image_url,
+    get_large_subject_cover_url, is_useful_image_url, write_episode_schedule_cache,
 };
 use bangumini_core::domain::airing_offset::apply_subject_airing_offset;
 use bangumini_core::domain::cross_season::get_cross_season_episode_offset;
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
 use bangumini_core::models::{
-    CollectionType, CompleteProgressTaskPayload, Episode, InfoboxValue, PagedResponse,
-    PersistentCollectionTaskStatus, RelatedCharacter, RelatedPerson, SetCollectionTypeTaskPayload,
-    Subject, SubjectRelation, SubjectType, UserCollection,
+    CollectionType, CompleteProgressTaskPayload, Episode, EpisodeScheduleCache, InfoboxValue,
+    PagedResponse, PersistentCollectionTaskStatus, RelatedCharacter, RelatedPerson,
+    SetCollectionTypeTaskPayload, Subject, SubjectRelation, SubjectType, UserCollection,
 };
 use bangumini_core::queue::{
     CollectionTask, get_collection_task_queue, get_optimistic_collection_patch_for_subject,
@@ -56,6 +56,8 @@ const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" view
 
 /// 详情页缓存最大新鲜度（24 小时）。
 pub const DETAIL_CACHE_MAX_AGE_MS: i64 = 1000 * 60 * 60 * 24;
+/// 关联音乐条目艺术家拉取并发上限（避免多张 OST/OP/ED 同时爆发请求）。
+const DETAIL_ARTIST_FETCH_CONCURRENCY: usize = 3;
 // 只读尚未清理的快照；不延长新鲜期，也不把回退值当作网络确认结果。
 const SNAPSHOT_MAX_AGE_MS: i64 = i64::MAX;
 const SUMMARY_ORIGINAL_MARKER: &str = "[简介原文]";
@@ -350,7 +352,20 @@ impl SubjectDetailDeps for BangumiDetailDeps {
     }
 
     fn write_episodes(&self, subject_id: u64, episodes: &PagedResponse<Episode>) -> CoreResult<()> {
-        self.db.write_cached_episodes(subject_id, episodes)
+        self.db.write_cached_episodes(subject_id, episodes)?;
+        // 同步写入收藏页剧集排期缓存，切回收藏页时可直接复用而无需重复请求 `/v0/episodes`
+        let main_eps: Vec<Episode> = episodes
+            .data
+            .iter()
+            .filter(|ep| ep.ep_type == 0)
+            .cloned()
+            .collect();
+        let rec = EpisodeScheduleCache {
+            episodes: main_eps,
+            checked_at: current_time_ms(),
+        };
+        let _ = write_episode_schedule_cache(&self.db, subject_id, &rec);
+        Ok(())
     }
 
     fn write_persons(&self, subject_id: u64, persons: &[RelatedPerson]) -> CoreResult<()> {
@@ -696,7 +711,8 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
                     async move { (id, d.get_subject(id).await) }
                 })
                 .collect();
-            for (id, res) in futures_join_all(futs).await {
+            for (id, res) in futures_join_all_bounded(futs, DETAIL_ARTIST_FETCH_CONCURRENCY).await
+            {
                 if let Ok(sub) = res {
                     next.artist_map.insert(id, extract_artist(&sub));
                     artist_writes.push(sub);
@@ -792,14 +808,19 @@ pub async fn load_subject_detail_data<D: SubjectDetailDeps + 'static>(
     (initial, settled)
 }
 
-async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
+async fn futures_join_all_bounded<F, T>(futs: Vec<F>, max_concurrency: usize) -> Vec<T>
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
     let mut handles = Vec::with_capacity(futs.len());
     for fut in futs {
-        handles.push(tokio::spawn(fut));
+        let sem = semaphore.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            fut.await
+        }));
     }
     let mut out = Vec::with_capacity(handles.len());
     for handle in handles {
@@ -4046,5 +4067,32 @@ mod tests {
             key: "Enter".into(),
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn futures_join_all_bounded_enforces_concurrency_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let futs: Vec<_> = (0..10)
+            .map(|idx| {
+                let a = active.clone();
+                let p = peak.clone();
+                async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    idx
+                }
+            })
+            .collect();
+        let results = futures_join_all_bounded(futs, 3).await;
+        assert_eq!(results.len(), 10);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 3,
+            "peak concurrency {} exceeded limit 3",
+            peak.load(Ordering::SeqCst)
+        );
     }
 }

@@ -21,10 +21,11 @@ use bangumini_core::traits::{CoreError, CoreResult};
 use gpui_kit::RenderImage;
 use image::{Frame, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::header::CONTENT_TYPE;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use url::Url;
 
 pub const MAX_COVER_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_CONCURRENT_COVER_DOWNLOADS: usize = 6;
 const COVER_RETRY_MS: i64 = 30_000;
 const COVER_USER_AGENT: &str = "Bangumini/1.0";
 
@@ -120,6 +121,7 @@ pub struct CoverImageCache {
     covers_dir: PathBuf,
     db: SqliteCache,
     proxy_holder: Arc<ProxyHolder>,
+    download_semaphore: Arc<Semaphore>,
     memory_images: StdMutex<HashMap<String, Arc<RenderImage>>>,
     memory_paths: StdMutex<HashMap<String, PathBuf>>,
     failed_urls: StdMutex<HashMap<String, i64>>,
@@ -128,10 +130,25 @@ pub struct CoverImageCache {
 
 impl CoverImageCache {
     pub fn new(covers_dir: PathBuf, db: SqliteCache, proxy_holder: Arc<ProxyHolder>) -> Self {
+        Self::with_max_concurrent_downloads(
+            covers_dir,
+            db,
+            proxy_holder,
+            MAX_CONCURRENT_COVER_DOWNLOADS,
+        )
+    }
+
+    pub fn with_max_concurrent_downloads(
+        covers_dir: PathBuf,
+        db: SqliteCache,
+        proxy_holder: Arc<ProxyHolder>,
+        max_concurrent_downloads: usize,
+    ) -> Self {
         Self {
             covers_dir,
             db,
             proxy_holder,
+            download_semaphore: Arc::new(Semaphore::new(max_concurrent_downloads.max(1))),
             memory_images: StdMutex::new(HashMap::new()),
             memory_paths: StdMutex::new(HashMap::new()),
             failed_urls: StdMutex::new(HashMap::new()),
@@ -296,45 +313,53 @@ impl CoverImageCache {
             }
         }
 
-        // 2. 下载到 %LOCALAPPDATA%\com.bangumini.app\covers\{hash:016x}.{ext}
-        let client = self.proxy_holder.client()?;
-        let response = client
-            .get(parsed)
-            .timeout(std::time::Duration::from_secs(15))
-            .header("User-Agent", COVER_USER_AGENT)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(format!("image request failed: {e}")))?;
+        // 2. 下载到 %LOCALAPPDATA%\com.bangumini.app\covers\{hash:016x}.{ext}（受并发上限保护）
+        let (content_type, bytes) = {
+            let _download_permit = self
+                .download_semaphore
+                .acquire()
+                .await
+                .map_err(|_| CoreError::Cancelled)?;
+            let client = self.proxy_holder.client()?;
+            let response = client
+                .get(parsed)
+                .timeout(std::time::Duration::from_secs(15))
+                .header("User-Agent", COVER_USER_AGENT)
+                .send()
+                .await
+                .map_err(|e| CoreError::Network(format!("image request failed: {e}")))?;
 
-        if !response.status().is_success() {
-            return Err(CoreError::Network(format!(
-                "Image request failed: {}",
-                response.status()
-            )));
-        }
+            if !response.status().is_success() {
+                return Err(CoreError::Network(format!(
+                    "Image request failed: {}",
+                    response.status()
+                )));
+            }
 
-        if let Some(len) = response.content_length()
-            && len as usize > MAX_COVER_BYTES
-        {
-            return Err(CoreError::Validation(
-                "Image is too large to cache".to_string(),
-            ));
-        }
+            if let Some(len) = response.content_length()
+                && len as usize > MAX_COVER_BYTES
+            {
+                return Err(CoreError::Validation(
+                    "Image is too large to cache".to_string(),
+                ));
+            }
 
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| CoreError::Network(format!("image read failed: {e}")))?;
-        if bytes.len() > MAX_COVER_BYTES {
-            return Err(CoreError::Validation(
-                "Image is too large to cache".to_string(),
-            ));
-        }
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| CoreError::Network(format!("image read failed: {e}")))?;
+            if bytes.len() > MAX_COVER_BYTES {
+                return Err(CoreError::Validation(
+                    "Image is too large to cache".to_string(),
+                ));
+            }
+            (content_type, bytes)
+        };
 
         let ext = extension_from_content_type(content_type.as_deref())
             .map(str::to_string)
@@ -603,5 +628,70 @@ mod tests {
         .await;
         assert!(!Path::new(&rec.local_path).exists());
         assert!(outside.is_file());
+    }
+
+    #[tokio::test]
+    async fn download_semaphore_bounds_concurrent_remote_cover_fetches() {
+        let dir = TempDir::new("cover-limit");
+        let covers_dir = dir.0.join("covers");
+        let db = SqliteCache::open_in_memory().unwrap();
+        let proxy = Arc::new(ProxyHolder::default());
+        let cache = Arc::new(CoverImageCache::with_max_concurrent_downloads(
+            covers_dir,
+            db,
+            proxy,
+            2,
+        ));
+
+        let png = make_1x1_png();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_srv = active.clone();
+        let peak_srv = peak.clone();
+        let server = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let a = active_srv.clone();
+                let p = peak_srv.clone();
+                let body = png.clone();
+                handles.push(tokio::spawn(async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        let mut tasks = Vec::new();
+        for idx in 0..6 {
+            let c = cache.clone();
+            let url = format!("http://{addr}/cover/{idx}.png");
+            tasks.push(tokio::spawn(async move { c.load_or_fetch(&url).await }));
+        }
+        for t in tasks {
+            assert!(t.await.unwrap().is_ok());
+        }
+        server.await.unwrap();
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "peak cover downloads {} exceeded limit 2",
+            peak.load(Ordering::SeqCst)
+        );
     }
 }

@@ -15,7 +15,10 @@ use crate::traits::ToastVariant;
 
 use super::sqlite::{SqliteCache, current_time_ms};
 
-pub const AUTO_REFRESH_MIN_INTERVAL_MS: i64 = 30_000;
+/// 自动刷新冷却间隔（2 分钟；手动 `Ctrl+R` 不受此限制）。
+pub const AUTO_REFRESH_MIN_INTERVAL_MS: i64 = 120_000;
+/// 每日放送 `/calendar` 后台自动刷新冷却间隔（15 分钟；服务端 `Cache-Control: max-age=3600`）。
+pub const CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS: i64 = 1000 * 60 * 15;
 pub const FORCE_WINDOW_MS: i64 = 1000 * 60 * 10;
 
 pub const COLLECTIONS_CACHE_PREFIX: &str = "collections-";

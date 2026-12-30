@@ -1155,6 +1155,39 @@ impl SqliteCache {
         self.read_subject_entry(subject_id, "episodes")
     }
 
+    /// 读取详情页缓存的剧集列表及原始 `updated_at` 时间戳（只读安全，供收藏页复用以避免重复请求 `/v0/episodes`）。
+    pub fn read_cached_episodes_with_updated_at(
+        &self,
+        subject_id: u64,
+    ) -> CoreResult<Option<(PagedResponse<Episode>, i64)>> {
+        let now_ms = current_time_ms();
+        self.with_connection(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT payload_json, updated_at FROM subject_cache_entries
+                     WHERE subject_id = ?1 AND kind = 'episodes' LIMIT 1",
+                    params![subject_id as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some((raw, updated_at)) = row else {
+                return Ok(None);
+            };
+            if !is_fresh(updated_at, now_ms) {
+                return Ok(None);
+            }
+            let Ok(payload) = serde_json::from_str::<PagedResponse<Episode>>(&raw) else {
+                return Ok(None);
+            };
+            let _ = conn.execute(
+                "UPDATE subject_cache_entries SET accessed_at = ?1 WHERE subject_id = ?2 AND kind = 'episodes'",
+                params![now_ms, subject_id as i64],
+            );
+            Ok(Some((payload, updated_at)))
+        })
+    }
+
     pub fn read_cached_episodes_within(
         &self,
         subject_id: u64,

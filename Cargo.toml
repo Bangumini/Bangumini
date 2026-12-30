@@ -25,7 +25,7 @@ serde_json = "1"
 thiserror = "2"
 
 # HTTP, URL, signing & crypto
-reqwest = { version = "0.12", features = ["json", "socks"] }
+reqwest = { version = "0.12", features = ["json", "socks", "native-tls-alpn"] }
 http = "1"
 url = "2"
 urlencoding = "2"

@@ -45,7 +45,8 @@ const NEXT_SEASON_MATCH_CACHE_PREFIX: &str = "next-season-match-";
 const LEGACY_SQLITE_NEXT_SEASON_CACHE_PREFIX: &str = "next-season-";
 const NEXT_SEASON_BASE_CACHE_TTL_MS: i64 = 1000 * 60 * 60 * 24;
 const NEXT_SEASON_BANGUMI_MATCH_TTL_MS: i64 = 1000 * 60 * 60 * 24 * 30;
-const NEXT_SEASON_MATCH_CONCURRENCY: usize = 4;
+const NEXT_SEASON_MATCH_CONCURRENCY: usize = 2;
+const NEXT_SEASON_MATCH_DELAY_MS: u64 = 250;
 const NEXT_SEASON_STALE_TIME_MS: i64 = 5 * 60 * 1000;
 
 /// 分页标识：`0..=6`（周日..周六）、`Tba`（未定）、`NonTv`（非TV）。
@@ -507,12 +508,18 @@ async fn resolve_next_season_entries(
         let semaphore = Arc::new(Semaphore::new(NEXT_SEASON_MATCH_CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
 
-        for (index, item, fallback) in pending {
+        for (slot_idx, (index, item, fallback)) in pending.into_iter().enumerate() {
             let permit_sem = semaphore.clone();
             let client = bangumi_client.clone();
             let db_clone = db.clone();
             join_set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await;
+                if slot_idx >= NEXT_SEASON_MATCH_CONCURRENCY {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        NEXT_SEASON_MATCH_DELAY_MS,
+                    ))
+                    .await;
+                }
                 let resolved = match fetch_bangumi_match(&client, &item).await {
                     Ok(next_match) => {
                         let _ = db_clone

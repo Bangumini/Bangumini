@@ -10,6 +10,10 @@ use crate::traits::{CoreError, CoreResult};
 
 /// 默认应用版本号（取自 Workspace Package 版本）。
 pub const DEFAULT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 单主机最大空闲连接数（启用 HTTP/2 多路复用后只需少量连接）。
+pub const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 2;
+/// 空闲连接保留时长（避免大量闲置连接长时间滞留在代理侧）。
+pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 构造 `Bangumini/<version>` User-Agent 字符串。
 pub fn format_user_agent(version: &str) -> String {
@@ -132,7 +136,9 @@ pub fn build_http_client(
     connect_timeout: Option<Duration>,
 ) -> CoreResult<Client> {
     let mut builder = proxy_client_builder(config)
-        .user_agent(user_agent.unwrap_or(&default_user_agent()));
+        .user_agent(user_agent.unwrap_or(&default_user_agent()))
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT);
     if let Some(timeout) = connect_timeout {
         builder = builder.connect_timeout(timeout);
     }
