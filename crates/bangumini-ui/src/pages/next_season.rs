@@ -1052,6 +1052,38 @@ async fn fetch_and_cache_next_season_base(
     Ok(items)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchBadgeTone {
+    Warning,
+    Manual,
+    Muted,
+}
+
+fn match_badge_spec(entry: &SeasonEntry) -> Option<(&'static str, MatchBadgeTone)> {
+    if !entry.match_resolved {
+        return None;
+    }
+    match entry.confidence {
+        NextSeasonMatchConfidence::High => None,
+        NextSeasonMatchConfidence::Low => {
+            if entry.bangumi_id.is_some() {
+                Some(("待确认", MatchBadgeTone::Warning))
+            } else if !entry.candidates.is_empty() {
+                Some(("待匹配", MatchBadgeTone::Warning))
+            } else {
+                Some(("未匹配", MatchBadgeTone::Muted))
+            }
+        }
+        NextSeasonMatchConfidence::Manual => {
+            if entry.bangumi_id.is_some() {
+                Some(("手动匹配", MatchBadgeTone::Manual))
+            } else {
+                Some(("不关联", MatchBadgeTone::Muted))
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DisplayedSeasonMeta {
     anilist_id: u64,
@@ -1976,13 +2008,26 @@ impl NextSeasonPage {
         if let Some(ctype) = collection_status {
             row = row.accessory(subject_tag(ctype.label()));
         }
-        if item.match_resolved && item.confidence == NextSeasonMatchConfidence::Low {
-            let (badge_text, is_amber) = if item.bangumi_id.is_some() {
-                ("待确认", true)
-            } else if !item.candidates.is_empty() {
-                ("待匹配", true)
-            } else {
-                ("未匹配", false)
+        if let Some((badge_text, tone)) = match_badge_spec(item) {
+            let (bg, hover_bg, border, fg) = match tone {
+                MatchBadgeTone::Warning => (
+                    hex_alpha(0xf59e0b, 0.16),
+                    hex_alpha(0xf59e0b, 0.28),
+                    hex_alpha(0xf59e0b, 0.35),
+                    hex(0xf59e0b),
+                ),
+                MatchBadgeTone::Manual => (
+                    hex_alpha(0x4ade80, 0.14),
+                    hex_alpha(0x4ade80, 0.24),
+                    hex_alpha(0x4ade80, 0.32),
+                    RaycastTokens::success(),
+                ),
+                MatchBadgeTone::Muted => (
+                    RaycastTokens::panel(),
+                    RaycastTokens::hover(),
+                    RaycastTokens::line(),
+                    RaycastTokens::fg_tertiary(),
+                ),
             };
             let entry_for_badge = item.clone();
             let weak_badge = cx.entity().downgrade();
@@ -1992,24 +2037,10 @@ impl NextSeasonPage {
                 .py(px(1.0))
                 .rounded(px(4.0))
                 .cursor_pointer()
-                .bg(if is_amber {
-                    hex_alpha(0xf59e0b, 0.16)
-                } else {
-                    RaycastTokens::panel()
-                })
+                .bg(bg)
                 .border_1()
-                .border_color(if is_amber {
-                    hex_alpha(0xf59e0b, 0.35)
-                } else {
-                    RaycastTokens::line()
-                })
-                .hover(move |s| {
-                    s.bg(if is_amber {
-                        hex_alpha(0xf59e0b, 0.28)
-                    } else {
-                        RaycastTokens::hover()
-                    })
-                })
+                .border_color(border)
+                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -2024,11 +2055,7 @@ impl NextSeasonPage {
                     Label::new(badge_text)
                         .text_xs()
                         .font_medium()
-                        .text_color(if is_amber {
-                            hex(0xf59e0b)
-                        } else {
-                            RaycastTokens::fg_tertiary()
-                        }),
+                        .text_color(fg),
                 );
             row = row.accessory(badge);
         }
@@ -2797,5 +2824,20 @@ mod tests {
         assert_eq!(entries[0].name_cn.as_deref(), Some("用户手动选择的番"));
         assert_eq!(entries[0].confidence, NextSeasonMatchConfidence::Manual);
         assert!(entries[0].match_resolved);
+        assert_eq!(
+            match_badge_spec(&entries[0]),
+            Some(("手动匹配", MatchBadgeTone::Manual))
+        );
+
+        let mut cleared_manual = entries[0].clone();
+        cleared_manual.bangumi_id = None;
+        assert_eq!(
+            match_badge_spec(&cleared_manual),
+            Some(("不关联", MatchBadgeTone::Muted))
+        );
+
+        let mut auto_high = entries[0].clone();
+        auto_high.confidence = NextSeasonMatchConfidence::High;
+        assert_eq!(match_badge_spec(&auto_high), None);
     }
 }
