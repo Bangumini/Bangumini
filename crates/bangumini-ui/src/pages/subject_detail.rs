@@ -1450,6 +1450,12 @@ impl SubjectDetailPage {
         }
         let title = self.task_subject_title(subject_id);
         let prev_type = self.detail_data.collection.as_ref().map(|c| c.collection_type);
+        if let Some(ref subject) = self.detail_data.subject {
+            let db = self.app_state.read(cx).db().clone();
+            if db.read_cached_subject(subject_id).ok().flatten().is_none() {
+                let _ = db.write_cached_subject_preview(subject.clone());
+            }
+        }
         let res = self.app_state.update(cx, |s, cx| {
             s.enqueue_set_collection_type(
                 SetCollectionTypeTaskPayload {
@@ -1591,6 +1597,12 @@ impl SubjectDetailPage {
             return;
         }
         let title = self.task_subject_title(subject_id);
+        if let Some(ref subject) = self.detail_data.subject {
+            let db = self.app_state.read(cx).db().clone();
+            if db.read_cached_subject(subject_id).ok().flatten().is_none() {
+                let _ = db.write_cached_subject_preview(subject.clone());
+            }
+        }
         let res = self.app_state.update(cx, |s, cx| {
             s.enqueue_complete_progress(
                 CompleteProgressTaskPayload {

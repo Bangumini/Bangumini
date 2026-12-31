@@ -29,7 +29,8 @@ use bangumini_core::cache::{
     CollectionsRefreshTrigger, EPISODES_CACHE_MAX_AGE, ForceWindow, SqliteCache,
     StaleRefreshCoordinator, backfill_total_episodes_from_cache, current_time_ms, diff_calendar,
     diff_collection_list, get_collections_cache_key, get_collections_refresh_toast,
-    get_episode_cache_key, get_preferred_subject_cover_url,
+    get_episode_cache_key, get_preferred_subject_cover_url, merge_concurrent_collection_changes,
+    update_collection_list_for_type,
 };
 use bangumini_core::config::{
     WebView2MigrationOutcome, load_native_config_or_default, migrate_from_webview2,
@@ -899,12 +900,23 @@ impl AppState {
                 self.rebuild_collection_status_map();
                 cx.notify();
             }
-            AppSignal::CollectionSynced(revision, owner, col) => {
+            AppSignal::CollectionSynced(revision, owner, mut col) => {
                 if !self.account_is_current(revision, &owner) {
                     return;
                 }
+                backfill_total_episodes_from_cache(&self.db, std::slice::from_mut(&mut col));
                 if let Ok(mut cache) = self.synced_collections_cache.lock() {
                     cache.insert(col.subject_id, col.clone());
+                }
+                let synced_at = current_time_ms();
+                for (&ct_u8, page) in &mut self.collections_memory {
+                    if let Some(ct) = CollectionType::from_u8(ct_u8) {
+                        let next_page = update_collection_list_for_type(page, &col, ct);
+                        if next_page != *page {
+                            *page = next_page;
+                            self.last_collections_landed_at.insert(ct_u8, synced_at);
+                        }
+                    }
                 }
                 self.collection_status_base
                     .insert(col.subject_id, col.collection_type);
@@ -2168,6 +2180,7 @@ impl AppState {
         let db = self.db.clone();
         let worker = self.task_worker.clone();
         let baseline = self.collections_memory.get(&collection_type.as_u8()).cloned();
+        let baseline_for_merge = baseline.clone();
         let baseline_calendar = self.calendar_memory.clone();
         let calendar_due_for_auto = baseline_calendar.is_none()
             || current_time_ms() - self.last_calendar_fetched_at_ms
@@ -2240,7 +2253,9 @@ impl AppState {
                                     .collect();
                                 let mut fallbacks = Vec::new();
                                 for sid in &pending_ids {
-                                    if let Ok(Some(c)) = db.read_cached_collection(&uname, *sid) {
+                                    if let Ok(Some(c)) =
+                                        db.read_cached_collection_or_subject_fallback(&uname, *sid)
+                                    {
                                         fallbacks.push(c);
                                     }
                                 }
@@ -2358,10 +2373,19 @@ impl AppState {
                 }
                 let landed_at = current_time_ms();
                 if let Some(page) = next_page {
-                    this.absorb_collection_page(&page.data);
+                    let final_page = if let Some(live_mem) =
+                        this.collections_memory.get(&collection_type.as_u8())
+                        && let Some(ref base) = baseline_for_merge
+                    {
+                        merge_concurrent_collection_changes(&page, base, live_mem, collection_type)
+                    } else {
+                        page
+                    };
+                    this.absorb_collection_page(&final_page.data);
                     this.last_collections_landed_at
                         .insert(collection_type.as_u8(), landed_at);
-                    this.collections_memory.insert(collection_type.as_u8(), page);
+                    this.collections_memory
+                        .insert(collection_type.as_u8(), final_page);
                     this.rebuild_collection_status_map();
                 }
                 if cal_fetched_ok {
@@ -2964,6 +2988,18 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|map| map.get(&subject_id).cloned())
+    }
+
+    /// 返回当前账号在本会话内已同步确认的全部收藏快照，供收藏页同步跨页面新增/变更的条目。
+    pub fn all_synced_collections(&self) -> Vec<UserCollection> {
+        if self.username().is_empty() {
+            return Vec::new();
+        }
+        self.synced_collections_cache
+            .lock()
+            .ok()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn airing_force_window(&self) -> &Arc<ForceWindow> {

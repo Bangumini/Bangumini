@@ -759,12 +759,31 @@ pub fn load_offline_collections_snapshot(
         .collect();
     for task in &user_tasks {
         let sid = task_subject_id(task);
-        if let Ok(Some(col)) = db.read_cached_collection(username, sid) {
+        if let Ok(Some(col)) = db.read_cached_collection_or_subject_fallback(username, sid) {
             fallbacks.insert(sid, col);
         }
     }
 
-    if let Some(ref mut p) = page {
+    if page.is_none() && !user_tasks.is_empty() && !fallbacks.is_empty() {
+        let fallback_list: Vec<UserCollection> = fallbacks.values().cloned().collect();
+        let empty = PagedResponse {
+            data: Vec::new(),
+            total: 0,
+            limit: 100,
+            offset: 0,
+        };
+        let merged = merge_pending_collection_tasks(
+            &empty,
+            None,
+            &user_tasks,
+            &fallback_list,
+            username,
+            collection_type,
+        );
+        if !merged.data.is_empty() {
+            page = Some(merged);
+        }
+    } else if let Some(ref mut p) = page {
         backfill_total_episodes_from_cache(db, &mut p.data);
         if !user_tasks.is_empty() {
             let fallback_list: Vec<UserCollection> = fallbacks.values().cloned().collect();
@@ -1211,17 +1230,18 @@ impl CollectionsPage {
                     self.observed_subject_ids.insert(c.subject_id);
                 }
             }
-            for &sid in &self.observed_subject_ids {
-                if let Some(col) = state_ref.synced_collection_snapshot(sid) {
-                    let changed = self
-                        .model
-                        .local_overrides
-                        .get(&sid)
-                        .is_none_or(|prev| prev.as_ref() != Some(&col));
-                    if changed {
-                        self.model.local_overrides.insert(sid, Some(col));
-                        self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
-                    }
+            // 同步全部本会话内已确认的收藏变更（含从日历/新番/搜索详情页新收藏并在后台完成同步的条目）
+            for col in state_ref.all_synced_collections() {
+                let sid = col.subject_id;
+                self.observed_subject_ids.insert(sid);
+                let changed = self
+                    .model
+                    .local_overrides
+                    .get(&sid)
+                    .is_none_or(|prev| prev.as_ref() != Some(&col));
+                if changed {
+                    self.model.local_overrides.insert(sid, Some(col));
+                    self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
                 }
             }
             (
@@ -1236,7 +1256,8 @@ impl CollectionsPage {
             if task_username(t) == username {
                 let sid = task_subject_id(t);
                 if !self.model.cached_fallbacks.contains_key(&sid)
-                    && let Ok(Some(col)) = db_handle.read_cached_collection(&username, sid)
+                    && let Ok(Some(col)) =
+                        db_handle.read_cached_collection_or_subject_fallback(&username, sid)
                 {
                     self.model.cached_fallbacks.insert(sid, col);
                     self.model.overrides_rev = self.model.overrides_rev.wrapping_add(1);
@@ -1553,7 +1574,9 @@ impl CollectionsPage {
                                     tasks.iter().map(task_subject_id).collect();
                                 let mut fallbacks = Vec::new();
                                 for sid in &pending_ids {
-                                    if let Ok(Some(c)) = db.read_cached_collection(&username, *sid) {
+                                    if let Ok(Some(c)) = db
+                                        .read_cached_collection_or_subject_fallback(&username, *sid)
+                                    {
                                         fallbacks.push(c);
                                     }
                                 }
@@ -3673,5 +3696,94 @@ mod tests {
             *checked_at > 0,
             "reused detail episodes should keep real updated_at timestamp instead of 0"
         );
+    }
+
+    #[test]
+    fn brand_new_collection_from_subject_preview_appears_optimistically_in_doing_and_wish() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let uname = "fixture";
+
+        // 仅在 subjects 表中有预览（模拟从日历/新番页刚打开的新条目，从未收藏过）
+        db.write_cached_subject_preview(make_subject(888)).unwrap();
+        db.write_cached_subject_preview(make_subject(889)).unwrap();
+
+        // 在看列表已有旧缓存，想看列表尚无任何缓存页
+        let doing_key = get_collections_cache_key(CollectionType::Doing, uname);
+        db.write_cached_value(
+            &doing_key,
+            &PagedResponse {
+                data: vec![make_collection(1, 2)],
+                total: 1,
+                limit: 100,
+                offset: 0,
+            },
+        )
+        .unwrap();
+
+        let pending_tasks = vec![
+            PersistentCollectionTask {
+                id: "set-collection-type:fixture:888".to_string(),
+                kind: CollectionTaskKind::SetCollectionType,
+                payload: CollectionTaskPayload::SetCollectionType(SetCollectionTypeTaskPayload {
+                    username: uname.to_string(),
+                    subject_id: 888,
+                    subject_title: "条目 888".to_string(),
+                    previous_type: None,
+                    next_type: CollectionType::Doing,
+                }),
+                status: PersistentCollectionTaskStatus::Pending,
+                attempt_count: 0,
+                last_error: None,
+                run_after: 0,
+                created_at: 10,
+                updated_at: 10,
+            },
+            PersistentCollectionTask {
+                id: "set-collection-type:fixture:889".to_string(),
+                kind: CollectionTaskKind::SetCollectionType,
+                payload: CollectionTaskPayload::SetCollectionType(SetCollectionTypeTaskPayload {
+                    username: uname.to_string(),
+                    subject_id: 889,
+                    subject_title: "条目 889".to_string(),
+                    previous_type: None,
+                    next_type: CollectionType::Wish,
+                }),
+                status: PersistentCollectionTaskStatus::Pending,
+                attempt_count: 0,
+                last_error: None,
+                run_after: 0,
+                created_at: 11,
+                updated_at: 11,
+            },
+        ];
+
+        // 1. 「在看」列表立即包含新收藏的 888
+        let (doing_page, _, _, _, doing_fallbacks) = load_offline_collections_snapshot(
+            &db,
+            uname,
+            CollectionType::Doing,
+            &pending_tasks,
+        );
+        let doing_ids: Vec<u64> = doing_page
+            .expect("doing page")
+            .data
+            .iter()
+            .map(|c| c.subject_id)
+            .collect();
+        assert!(doing_ids.contains(&888));
+        assert!(doing_ids.contains(&1));
+        assert!(doing_fallbacks.contains_key(&888));
+
+        // 2. 「想看」列表即使之前没有缓存页，也能立即展示新收藏的 889
+        let (wish_page, _, _, _, wish_fallbacks) =
+            load_offline_collections_snapshot(&db, uname, CollectionType::Wish, &pending_tasks);
+        let wish_ids: Vec<u64> = wish_page
+            .expect("wish page synthesized from optimistic task")
+            .data
+            .iter()
+            .map(|c| c.subject_id)
+            .collect();
+        assert_eq!(wish_ids, vec![889]);
+        assert!(wish_fallbacks.contains_key(&889));
     }
 }

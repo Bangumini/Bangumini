@@ -982,6 +982,35 @@ impl SqliteCache {
         })
     }
 
+    /// 读取本地收藏缓存；若条目为全新收藏（尚未写入 `subject_collections`），
+    /// 则从本地条目预览/详情缓存合成占位 `UserCollection` 供离线队列乐观投影使用。
+    pub fn read_cached_collection_or_subject_fallback(
+        &self,
+        username: &str,
+        subject_id: u64,
+    ) -> CoreResult<Option<UserCollection>> {
+        if let Some(col) = self.read_cached_collection(username, subject_id)? {
+            return Ok(Some(col));
+        }
+        let subject = match self.read_cached_subject(subject_id)? {
+            Some(s) => Some(s),
+            None => self.read_cached_subject_deep(subject_id)?,
+        };
+        Ok(subject.map(|subject| UserCollection {
+            updated_at: String::new(),
+            comment: None,
+            tags: Vec::new(),
+            subject_type: subject.subject_type,
+            subject,
+            subject_id,
+            vol_status: 0,
+            ep_status: 0,
+            collection_type: crate::models::CollectionType::Wish,
+            rate: 0,
+            private: false,
+        }))
+    }
+
     pub fn write_cached_collection(
         &self,
         username: &str,

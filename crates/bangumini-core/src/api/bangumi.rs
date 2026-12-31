@@ -166,6 +166,7 @@ pub struct SearchSubjectsParams {
     pub keyword: String,
     pub sort: Option<SearchSort>,
     pub subject_types: Vec<u32>,
+    pub air_date: Vec<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -461,8 +462,10 @@ impl BangumiClient {
 
         #[derive(Serialize)]
         struct Filter<'a> {
-            #[serde(rename = "type")]
+            #[serde(rename = "type", skip_serializing_if = "<[_]>::is_empty")]
             subject_type: &'a [u32],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            air_date: &'a [String],
         }
         #[derive(Serialize)]
         struct Body<'a> {
@@ -475,11 +478,12 @@ impl BangumiClient {
         let body = Body {
             keyword: &params.keyword,
             sort: params.sort.unwrap_or(SearchSort::Rank),
-            filter: if params.subject_types.is_empty() {
+            filter: if params.subject_types.is_empty() && params.air_date.is_empty() {
                 None
             } else {
                 Some(Filter {
                     subject_type: &params.subject_types,
+                    air_date: &params.air_date,
                 })
             },
         };
@@ -494,6 +498,7 @@ impl BangumiClient {
                 keyword: keyword.to_string(),
                 sort: None,
                 subject_types: vec![2],
+                air_date: Vec::new(),
                 limit: Some(3),
                 offset: None,
             })

@@ -441,7 +441,7 @@ impl AniListClient {
 
         while has_next {
             let query = format!(
-                "{{ Page(page: {page}, perPage: 50) {{ pageInfo {{ hasNextPage }} media(season: {season}, seasonYear: {season_year}, type: ANIME, sort: POPULARITY_DESC) {{ id title {{ native romaji }} coverImage {{ large }} startDate {{ year month day }} nextAiringEpisode {{ airingAt episode }} episodes format }} }} }}"
+                "{{ Page(page: {page}, perPage: 50) {{ pageInfo {{ hasNextPage }} media(season: {season}, seasonYear: {season_year}, type: ANIME, isAdult: false, sort: POPULARITY_DESC) {{ id title {{ native romaji }} coverImage {{ large }} startDate {{ year month day }} nextAiringEpisode {{ airingAt episode }} episodes format }} }} }}"
             );
             let payload = serde_json::to_string(&QueryBody { query })
                 .map_err(|e| CoreError::Validation(e.to_string()))?;
@@ -808,6 +808,7 @@ mod tests {
         assert!(q1.contains("Page(page: 1, perPage: 50)"));
         assert!(q1.contains("season: WINTER"));
         assert!(q1.contains("seasonYear: 2027"));
+        assert!(q1.contains("isAdult: false"));
         assert!(q2.contains("Page(page: 2, perPage: 50)"));
     }
 

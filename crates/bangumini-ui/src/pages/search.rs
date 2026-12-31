@@ -230,6 +230,7 @@ impl SearchPage {
             keyword: key.keyword.clone(),
             sort: Some(SearchSort::Rank),
             subject_types: key.subject_type.map(|t| vec![t]).unwrap_or_default(),
+            air_date: Vec::new(),
             limit: Some(SEARCH_PAGE_LIMIT as u32),
             offset: Some(((key.page.saturating_sub(1)) * SEARCH_PAGE_LIMIT) as u32),
         };
