@@ -1425,8 +1425,8 @@ impl OffsetSyncManager {
         }
         .await;
 
-        let final_result = match work_result {
-            Ok(()) => Ok(()),
+        let (final_result, retry_delay) = match work_result {
+            Ok(()) => (Ok(()), None),
             Err(err) => {
                 let formatted = match &err {
                     CoreError::Validation(msg) | CoreError::Storage(msg) => msg.clone(),
@@ -1453,31 +1453,31 @@ impl OffsetSyncManager {
                     }
                 };
                 if !is_current {
-                    Ok(())
+                    (Ok(()), None)
                 } else {
                     self.notify_if_changed(patch);
-                    if let Some(delay) = retry_delay {
-                        self.schedule_after(delay);
-                    }
-                    Err(CoreError::Other(formatted))
+                    (Err(CoreError::Other(formatted)), retry_delay)
                 }
             }
         };
 
-        let should_rerun = {
+        // 必须先清除 in_flight 再调度退避重试，否则 schedule_after 会把 retry_delay 误转为 rerun 并退化成 debounce。
+        let next_delay = {
             let mut guard = self.inner.lock().unwrap();
             if guard.in_flight.as_ref().is_some_and(|f| f.generation == version) {
                 guard.in_flight = None;
             }
             if guard.current(version, Some(&account)) && guard.rerun {
                 guard.rerun = false;
-                true
+                Some(self.debounce)
+            } else if guard.current(version, Some(&account)) {
+                retry_delay
             } else {
-                false
+                None
             }
         };
-        if should_rerun {
-            self.schedule_after(self.debounce);
+        if let Some(delay) = next_delay {
+            self.schedule_after(delay);
         }
 
         let shared = final_result.as_ref().map(|_| ()).map_err(|e| SharedSyncError::from_core(CoreError::Other(e.to_string())));
