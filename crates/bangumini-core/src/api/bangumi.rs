@@ -574,7 +574,7 @@ impl BangumiClient {
         })
     }
 
-    /// `GET /v0/users/{username}/collections` — 全量获取用户收藏（自动分页）
+    /// `GET /v0/users/{username}/collections` — 全量获取用户收藏（自动分页、跨页去重与轻度节流）
     pub async fn get_all_user_collections(
         &self,
         username: &str,
@@ -586,21 +586,31 @@ impl BangumiClient {
             limit: 100,
             offset: 0,
         };
+        let mut seen = std::collections::HashSet::new();
+        let mut raw_offset: u32 = 0;
 
         loop {
+            if raw_offset > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let page = self
                 .get_user_collections(&UserCollectionsParams {
                     username: username.to_string(),
                     subject_type: None,
                     collection_type,
                     limit: Some(100),
-                    offset: Some(result.data.len() as u32),
+                    offset: Some(raw_offset),
                 })
                 .await?;
-            let page_empty = page.data.is_empty();
-            result.data.extend(page.data);
+            let fetched_len = page.data.len();
+            raw_offset = raw_offset.saturating_add(fetched_len as u32);
+            for item in page.data {
+                if seen.insert(item.subject_id) {
+                    result.data.push(item);
+                }
+            }
             result.total = page.total;
-            if result.data.len() >= page.total as usize || page_empty {
+            if raw_offset >= page.total || fetched_len == 0 {
                 break;
             }
         }
@@ -1129,6 +1139,49 @@ mod tests {
             peak.load(Ordering::SeqCst) <= 2,
             "peak concurrency {} exceeded limit 2",
             peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_all_user_collections_paginates_and_deduplicates_across_pages() {
+        let (base_url, server) = spawn_mock_server(vec![
+            Some((
+                200,
+                r#"{"data":[{"subject_id":101,"type":2,"subject":{"id":101,"name":"S1"}},{"subject_id":102,"type":2,"subject":{"id":102,"name":"S2"}}],"total":5,"limit":100,"offset":0}"#,
+            )),
+            Some((
+                200,
+                r#"{"data":[{"subject_id":102,"type":2,"subject":{"id":102,"name":"S2-dup"}},{"subject_id":103,"type":2,"subject":{"id":103,"name":"S3"}}],"total":5,"limit":100,"offset":2}"#,
+            )),
+            Some((
+                200,
+                r#"{"data":[{"subject_id":104,"type":2,"subject":{"id":104,"name":"S4"}}],"total":5,"limit":100,"offset":4}"#,
+            )),
+        ])
+        .await;
+
+        let client = test_client(base_url, Arc::new(NoAuthProvider));
+        let all = client
+            .get_all_user_collections("u1", Some(CollectionType::Collect))
+            .await
+            .unwrap();
+        let ids: Vec<u64> = all.data.iter().map(|c| c.subject_id).collect();
+        assert_eq!(ids, vec![101, 102, 103, 104]);
+        assert_eq!(all.total, 5);
+
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[0].request_line,
+            "GET /v0/users/u1/collections?type=2&limit=100 HTTP/1.1"
+        );
+        assert_eq!(
+            reqs[1].request_line,
+            "GET /v0/users/u1/collections?type=2&limit=100&offset=2 HTTP/1.1"
+        );
+        assert_eq!(
+            reqs[2].request_line,
+            "GET /v0/users/u1/collections?type=2&limit=100&offset=4 HTTP/1.1"
         );
     }
 }

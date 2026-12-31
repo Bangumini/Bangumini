@@ -22,8 +22,8 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app_state::{AppState, Route};
-use crate::components::SubjectRow;
+use crate::app_state::{AppState, CollectionPaletteTarget, Route};
+use crate::components::{SubjectRow, subject_tag};
 use crate::keymap::{
     GpuiShortcutBinding, GpuiShortcutHandler, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
     ShortcutRegistrationHandle, ShortcutSpec,
@@ -293,6 +293,7 @@ impl SearchPage {
                 *state_ref.route() == Route::Search,
                 state_ref.is_bootstrap_blocked(),
                 state_ref.is_filter_palette_open()
+                    || state_ref.is_collection_palette_open()
                     || state_ref.is_sync_queue_expanded()
                     || state_ref.is_proxy_modal_open(),
             )
@@ -337,6 +338,7 @@ impl SearchPage {
             },
         );
 
+        let self_for_palette = cx.entity().downgrade();
         let self_for_copy = cx.entity().downgrade();
         let self_for_open = cx.entity().downgrade();
         let self_for_page = cx.entity().downgrade();
@@ -345,6 +347,41 @@ impl SearchPage {
         let self_for_enter = cx.entity().downgrade();
 
         let bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| has_results),
+                Rc::new(move |_, _, cx| {
+                    let _ = self_for_palette.update(cx, |this, cx| {
+                        if let Some(s) = this
+                            .results
+                            .as_ref()
+                            .and_then(|r| r.data.get(this.focused_index))
+                            .cloned()
+                        {
+                            let title = if !s.name_cn.is_empty() {
+                                s.name_cn.clone()
+                            } else {
+                                s.name.clone()
+                            };
+                            let sid = s.id;
+                            this.app_state.update(cx, |state, cx| {
+                                let current_type = state.collection_status(sid);
+                                state.open_collection_palette(
+                                    CollectionPaletteTarget {
+                                        subject_id: sid,
+                                        subject_title: title,
+                                        current_type,
+                                        subject_preview: Some(s),
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                }),
+            ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(true)
@@ -552,6 +589,8 @@ impl Render for SearchPage {
                 .filter(|&v| v > 0.0)
                 .or_else(|| (subject.rating.score > 0.0).then_some(subject.rating.score));
 
+            let collection_status = self.app_state.read(cx).collection_status(subject.id);
+
             let mut row = SubjectRow::new(title)
                 .id(("search-subject-row", subject.id))
                 .subject_id(subject.id)
@@ -559,6 +598,9 @@ impl Render for SearchPage {
                 .subtitle(subtitle)
                 .selected(i == focused_index);
 
+            if let Some(ctype) = collection_status {
+                row = row.accessory(subject_tag(ctype.label()));
+            }
             if let Some(type_label) = subject.subject_type.label() {
                 row = row.meta(type_label);
             }

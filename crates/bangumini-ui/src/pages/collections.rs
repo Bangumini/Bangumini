@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use bangumini_core::api::{AniListClient, BangumiClient, UserCollectionsParams};
+use bangumini_core::api::{AniListClient, BangumiClient};
 use bangumini_core::cache::{
     AIRING_REFRESH_MIN_INTERVAL, CALENDAR_AUTO_REFRESH_MIN_INTERVAL_MS, CALENDAR_CACHE_KEY,
     CollectionPatch, SqliteCache, apply_collection_patch, backfill_total_episodes_from_cache,
@@ -63,7 +63,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app_state::{AppState, Route};
+use crate::app_state::{AppState, CollectionPaletteTarget, Route};
 use crate::components::SubjectRow;
 use crate::keymap::{
     GpuiShortcutBinding, GpuiShortcutHandler, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
@@ -1546,21 +1546,9 @@ impl CollectionsPage {
                         if skip_col {
                             return Ok(None);
                         }
-                        let page_res = if is_watching {
-                            client
-                                .get_all_user_collections(&username, Some(CollectionType::Doing))
-                                .await
-                        } else {
-                            client
-                                .get_user_collections(&UserCollectionsParams {
-                                    username: username.clone(),
-                                    subject_type: None,
-                                    collection_type: Some(collection_type),
-                                    limit: Some(100),
-                                    offset: None,
-                                })
-                                .await
-                        };
+                        let page_res = client
+                            .get_all_user_collections(&username, Some(collection_type))
+                            .await;
                         match page_res {
                             Ok(mut page) => {
                                 backfill_total_episodes_from_cache(&db, &mut page.data);
@@ -1593,14 +1581,12 @@ impl CollectionsPage {
                                         page.data.iter().map(|c| c.subject.clone()).collect();
                                     let _ = db.write_cached_subject_previews(&previews);
                                     let _ = db.write_cached_value(&cache_key, &page);
-                                    for item in &page.data {
-                                        let _ = db.write_cached_collection(&username, item);
-                                    }
+                                    let _ = db.write_cached_collections(&username, &page.data);
                                 } else {
                                     let diff = diff_collection_list(
                                         baseline_for_bg.as_ref(),
                                         &merged,
-                                        is_watching,
+                                        true,
                                     );
                                     if diff.changed {
                                         let persistable: Vec<UserCollection> = diff
@@ -1614,9 +1600,7 @@ impl CollectionsPage {
                                             .map(|c| c.subject.clone())
                                             .collect();
                                         let _ = db.write_cached_subject_previews(&previews);
-                                        for item in &persistable {
-                                            let _ = db.write_cached_collection(&username, item);
-                                        }
+                                        let _ = db.write_cached_collections(&username, &persistable);
                                     }
                                 }
                                 Ok(Some(merged))
@@ -2290,6 +2274,7 @@ impl CollectionsPage {
                 *state_ref.route() == Route::Collections,
                 state_ref.is_bootstrap_blocked(),
                 state_ref.is_filter_palette_open()
+                    || state_ref.is_collection_palette_open()
                     || state_ref.is_sync_queue_expanded()
                     || state_ref.is_proxy_modal_open(),
                 Self::current_collection_type(state_ref) == CollectionType::Doing,
@@ -2338,6 +2323,7 @@ impl CollectionsPage {
         );
 
         let self_for_refresh = cx.entity().downgrade();
+        let self_for_collection_palette = cx.entity().downgrade();
         let self_for_open = cx.entity().downgrade();
         let self_for_copy = cx.entity().downgrade();
         let self_for_page = cx.entity().downgrade();
@@ -2353,6 +2339,37 @@ impl CollectionsPage {
                 Rc::new(move |_, _, cx| {
                     let _ = self_for_refresh.update(cx, |this, cx| {
                         this.trigger_manual_refresh(cx);
+                    });
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| has_items),
+                Rc::new(move |_, _, cx| {
+                    let _ = self_for_collection_palette.update(cx, |this, cx| {
+                        let (paged, _, _, _) = this.current_paged_items(cx);
+                        if paged.is_empty() {
+                            return;
+                        }
+                        let idx = this.focused_index.min(paged.len() - 1);
+                        let col = &paged[idx].collection;
+                        let s = &col.subject;
+                        let title = if !s.name_cn.is_empty() {
+                            s.name_cn.clone()
+                        } else {
+                            s.name.clone()
+                        };
+                        let target = CollectionPaletteTarget {
+                            subject_id: col.subject_id,
+                            subject_title: title,
+                            current_type: Some(col.collection_type),
+                            subject_preview: Some(s.clone()),
+                        };
+                        this.app_state.update(cx, |state, cx| {
+                            state.open_collection_palette(target, cx);
+                        });
                     });
                 }),
             ),

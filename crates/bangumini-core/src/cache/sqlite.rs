@@ -1019,6 +1019,54 @@ impl SqliteCache {
         self.write_cached_collection_at(username, collection, current_time_ms())
     }
 
+    pub fn write_cached_collections(
+        &self,
+        username: &str,
+        collections: &[UserCollection],
+    ) -> CoreResult<()> {
+        self.write_cached_collections_at(username, collections, current_time_ms())
+    }
+
+    pub fn write_cached_collections_at(
+        &self,
+        username: &str,
+        collections: &[UserCollection],
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        if username.is_empty() || collections.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(i64, String)> = collections
+            .iter()
+            .map(|c| {
+                let json = serde_json::to_string(c)
+                    .map_err(|e| CoreError::Storage(format!("serialize collection failed: {e}")))?;
+                Ok((c.subject_id as i64, json))
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO subject_collections (username, subject_id, payload_json, updated_at, accessed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)
+                         ON CONFLICT(username, subject_id) DO UPDATE SET
+                           payload_json = excluded.payload_json,
+                           updated_at = excluded.updated_at,
+                           accessed_at = excluded.updated_at",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for (subject_id, json) in &encoded {
+                    stmt.execute(params![username, subject_id, json, now_ms])
+                        .map_err(map_sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+    }
+
     pub fn write_cached_collection_at(
         &self,
         username: &str,

@@ -844,4 +844,36 @@ mod tests {
         assert!(coord.get_last_cache_refresh_at(&["calendar"]) > 0);
         coord.wait_for_cache_refresh(&["calendar"]).await;
     }
+
+    #[test]
+    fn write_cached_collections_persists_batch_in_single_transaction() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let items = vec![
+            make_collection(101, CollectionType::Collect, 12),
+            make_collection(102, CollectionType::Collect, 24),
+            make_collection(103, CollectionType::Collect, 13),
+        ];
+        db.write_cached_collections_at("alice", &items, NOW).unwrap();
+
+        for item in &items {
+            let entry = db
+                .read_cached_collection_at("alice", item.subject_id, NOW)
+                .unwrap()
+                .expect("collection should exist");
+            assert_eq!(entry.subject_id, item.subject_id);
+            assert_eq!(entry.ep_status, item.ep_status);
+            assert_eq!(entry.collection_type, CollectionType::Collect);
+        }
+
+        // 再次批量写入更新 ep_status 与状态
+        let updated = vec![make_collection(102, CollectionType::Doing, 5)];
+        db.write_cached_collections_at("alice", &updated, NOW + 500)
+            .unwrap();
+        let entry = db
+            .read_cached_collection_at("alice", 102, NOW + 500)
+            .unwrap()
+            .expect("updated collection should exist");
+        assert_eq!(entry.collection_type, CollectionType::Doing);
+        assert_eq!(entry.ep_status, 5);
+    }
 }

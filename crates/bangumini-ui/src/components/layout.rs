@@ -22,7 +22,7 @@ use gpui_kit::{
     transparent_black,
 };
 
-use crate::app_state::{AppState, Route};
+use crate::app_state::{AppState, COLLECTION_PALETTE_OPTIONS, Route};
 use crate::components::CustomSelectButton;
 use crate::components::fetch_indicator::{FetchIndicatorView, FetchingBar};
 use crate::image_cache::decode_render_image;
@@ -627,30 +627,30 @@ impl LayoutView {
             ],
             Route::Collections => vec![
                 key_hint("↵", "打开"),
+                key_hint("Ctrl+K", "收藏状态"),
                 key_hint("Ctrl+↵", "复制名称"),
                 key_hint("↑↓", "选择"),
                 key_hint("Ctrl+←→", "翻页"),
                 key_hint("Ctrl+↑↓", "切标签"),
-                key_hint("Tab", "侧边栏"),
                 key_hint("Ctrl+R", "同步刷新"),
                 key_hint("Ctrl+O", "浏览器打开"),
             ],
             Route::Calendar | Route::NextSeason => vec![
                 key_hint("↵", "打开"),
+                key_hint("Ctrl+K", "收藏状态"),
                 key_hint("Ctrl+↵", "复制名称"),
                 key_hint("↑↓", "选择"),
                 key_hint("←→", "切星期"),
                 key_hint("Ctrl+↑↓", "切标签"),
-                key_hint("Tab", "侧边栏"),
                 key_hint("Ctrl+O", "浏览器打开"),
             ],
             Route::Search => vec![
                 key_hint("↵", "搜索/打开"),
+                key_hint("Ctrl+K", "收藏状态"),
                 key_hint("Ctrl+↵", "复制名称"),
                 key_hint("↑↓", "选择"),
                 key_hint("Ctrl+←→", "翻页"),
                 key_hint("Ctrl+↑↓", "切标签"),
-                key_hint("Tab", "侧边栏"),
                 key_hint("Ctrl+P", "筛选"),
             ],
             Route::Login | Route::SubjectDetail(_) => vec![
@@ -817,6 +817,161 @@ impl LayoutView {
         Some(overlay)
     }
 
+    fn render_collection_palette(&self, state: &AppState) -> Option<AnyElement> {
+        let target = state.collection_palette_target()?;
+        let active_idx = state.collection_palette_index();
+        let current_type = state
+            .collection_status(target.subject_id)
+            .or(target.current_type);
+        let app_for_backdrop = self.app_state.clone();
+        let search_focus = self.search_input.clone();
+
+        let mut list = v_flex().px_2().pb_1().gap_0p5();
+        for (idx, (col_type, label, key)) in COLLECTION_PALETTE_OPTIONS.iter().enumerate() {
+            let is_highlighted = idx == active_idx;
+            let is_current = current_type == Some(*col_type);
+            let app_for_item = self.app_state.clone();
+            let focus_after = self.search_input.clone();
+
+            let dot = if is_current {
+                div()
+                    .w(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new("●")
+                            .text_xs()
+                            .text_color(if is_highlighted {
+                                RaycastTokens::accent_fg()
+                            } else {
+                                RaycastTokens::accent()
+                            }),
+                    )
+            } else {
+                div().w(px(14.0))
+            };
+
+            let row = div()
+                .id(SharedString::from(format!("collection-palette-opt-{idx}")))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if is_highlighted {
+                    RaycastTokens::accent()
+                } else {
+                    transparent_black()
+                })
+                .hover(move |s| {
+                    if is_highlighted {
+                        s
+                    } else {
+                        s.bg(RaycastTokens::hover())
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    app_for_item.update(cx, |s, cx| {
+                        s.apply_collection_palette(Some(idx), cx);
+                    });
+                    focus_after.focus_handle(cx).focus(window, cx);
+                })
+                .child(
+                    div().w(px(16.0)).flex().justify_center().child(
+                        Label::new(*key).text_xs().text_color(if is_highlighted {
+                            RaycastTokens::accent_fg()
+                        } else {
+                            RaycastTokens::fg_tertiary()
+                        }),
+                    ),
+                )
+                .child(dot)
+                .child(
+                    Label::new(*label)
+                        .text_xs()
+                        .text_color(if is_highlighted {
+                            RaycastTokens::accent_fg()
+                        } else {
+                            RaycastTokens::fg_secondary()
+                        }),
+                );
+
+            list = list.child(row);
+        }
+
+        let mut header = v_flex().px_4().pt_3().pb_2().gap_0p5().child(
+            Label::new("收藏状态")
+                .text_xs()
+                .font_semibold()
+                .text_color(RaycastTokens::fg()),
+        );
+        if !target.subject_title.is_empty() {
+            header = header.child(
+                Label::new(target.subject_title.clone())
+                    .text_xs()
+                    .text_color(RaycastTokens::fg_tertiary())
+                    .truncate(),
+            );
+        }
+
+        let card = v_flex()
+            .id("collection-palette-card")
+            .w(px(280.0))
+            .bg(RaycastTokens::elevated())
+            .rounded(RADIUS_CARD)
+            .border_1()
+            .border_color(RaycastTokens::line_strong())
+            .shadow_xl()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(list)
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(RaycastTokens::line())
+                    .child(
+                        Label::new("↑↓ 导航 · 1-5 快捷选择 · Enter 确认 · Esc 关闭")
+                            .text_xs()
+                            .text_color(RaycastTokens::fg_tertiary()),
+                    ),
+            );
+
+        let overlay = div()
+            .id("collection-palette-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(140.0))
+            .bg(RaycastTokens::backdrop_dim())
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                app_for_backdrop.update(cx, |s, cx| {
+                    s.close_collection_palette(cx);
+                });
+                search_focus.focus_handle(cx).focus(window, cx);
+            })
+            .child(card)
+            .into_any_element();
+
+        Some(overlay)
+    }
+
     /// 供 `BanguminiRootView::render` 调用的主壳层渲染入口（保持 `&self` + `cx: &App` 签名）。
     pub fn render_with_content(
         &self,
@@ -832,7 +987,9 @@ impl LayoutView {
         let sidebar = self.render_sidebar(state, collapsed);
         let header = self.render_header(state);
         let footer = self.render_footer(&route);
-        let palette = self.render_filter_palette(state);
+        let palette = self
+            .render_collection_palette(state)
+            .or_else(|| self.render_filter_palette(state));
 
         let main_col = v_flex()
             .flex_1()

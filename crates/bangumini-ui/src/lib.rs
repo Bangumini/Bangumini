@@ -59,7 +59,9 @@ struct ShellShortcutKey {
     dock_expanded: bool,
     proxy_open: bool,
     palette_open: bool,
+    collection_palette_open: bool,
     is_search_route: bool,
+    is_list_route: bool,
     in_main_layout: bool,
 }
 
@@ -106,6 +108,7 @@ struct ReadyRootView {
     dock_esc_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     proxy_esc_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     layout_capture_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
+    collection_palette_capture_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
     layout_shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
 }
 
@@ -163,9 +166,11 @@ impl BanguminiRootView {
                 return;
             };
             let next_route = state_ent.read(cx).route().clone();
-            if should_reset_focus_on_route_change(&ready.last_route, &next_route) {
-                // Settings / Login / SubjectDetail 会卸载顶部 search_input（或切换详情页内的 AiringOffsetControl），
-                // 避免保留失效焦点导致后续 Backspace/Esc 被误判为输入框内或额外触发 Window::refresh
+            let collection_palette_open = state_ent.read(cx).is_collection_palette_open();
+            if should_reset_focus_on_route_change(&ready.last_route, &next_route)
+                || collection_palette_open
+            {
+                // Settings / Login / SubjectDetail 会卸载顶部 search_input，打开收藏状态面板时也需释放输入框焦点避免数字键 1-5 误输入
                 ready.focus_handle.focus(window, cx);
             }
             ready.last_route = next_route;
@@ -181,6 +186,7 @@ impl BanguminiRootView {
         let dock_esc_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let proxy_esc_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let layout_capture_handle = ShortcutRegistrationHandle::new(keymap.clone());
+        let collection_palette_capture_handle = ShortcutRegistrationHandle::new(keymap.clone());
         let layout_shortcut_handle = ShortcutRegistrationHandle::new(keymap);
 
         let layout = cx.new(|cx| LayoutView::new(app_state.clone(), window, cx));
@@ -221,6 +227,7 @@ impl BanguminiRootView {
             dock_esc_handle,
             proxy_esc_handle,
             layout_capture_handle,
+            collection_palette_capture_handle,
             layout_shortcut_handle,
         };
         // 点击非输入控件会将焦点交给根节点；把根节点当作顶栏输入框的默认入口。
@@ -274,6 +281,7 @@ impl ReadyRootView {
             && !state.is_bootstrap_blocked()
             && !state.is_proxy_modal_open()
             && !state.is_filter_palette_open()
+            && !state.is_collection_palette_open()
             && !state.is_sync_queue_expanded()
             && !state.is_hotkey_recording()
             && gpui_kit::base::active_focus_trap(window, cx).is_none()
@@ -300,7 +308,12 @@ impl ReadyRootView {
         let dock_expanded = state_ref.is_sync_queue_expanded();
         let proxy_open = state_ref.is_proxy_modal_open();
         let palette_open = state_ref.is_filter_palette_open();
+        let collection_palette_open = state_ref.is_collection_palette_open();
         let is_search_route = *state_ref.route() == Route::Search;
+        let is_list_route = matches!(
+            state_ref.route(),
+            Route::Collections | Route::Calendar | Route::NextSeason | Route::Search
+        );
         let in_main_layout = state_ref.is_authenticated()
             && !matches!(state_ref.route(), Route::Login | Route::SubjectDetail(_));
 
@@ -309,7 +322,9 @@ impl ReadyRootView {
             dock_expanded,
             proxy_open,
             palette_open,
+            collection_palette_open,
             is_search_route,
+            is_list_route,
             in_main_layout,
         };
         if self.last_shortcut_key == Some(next_key) {
@@ -418,9 +433,85 @@ impl ReadyRootView {
         self.layout_capture_handle.sync(
             capture_bindings,
             ShortcutOptions {
-                enabled: in_main_layout && !palette_open && !proxy_open,
+                enabled: in_main_layout && !palette_open && !collection_palette_open && !proxy_open,
                 phase: KeyPhase::Capture,
                 priority: PRIORITY_LAYOUT,
+            },
+        );
+
+        // 3b. Priority 30 (Capture): 列表页 `Ctrl+K` 收藏状态命令面板交互（在 Capture 阶段拦截 1-5/方向键/Enter/Esc，绝不落入搜索输入框）
+        let state_col_close_k = self.app_state.clone();
+        let layout_col_close_k = self.layout.clone();
+        let state_col_close_esc = self.app_state.clone();
+        let layout_col_close_esc = self.layout.clone();
+        let state_col_down = self.app_state.clone();
+        let state_col_up = self.app_state.clone();
+        let state_col_enter = self.app_state.clone();
+        let layout_col_enter = self.layout.clone();
+        let state_col_num = self.app_state.clone();
+        let layout_col_num = self.layout.clone();
+        let collection_palette_bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k").with_mod(true).stop_propagation(true),
+                Rc::new(move |_, window, cx| {
+                    state_col_close_k.update(cx, |s, cx| s.close_collection_palette(cx));
+                    layout_col_close_k.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Escape").stop_propagation(true),
+                Rc::new(move |_, window, cx| {
+                    state_col_close_esc.update(cx, |s, cx| s.close_collection_palette(cx));
+                    layout_col_close_esc.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowDown").stop_propagation(true),
+                Rc::new(move |_, _, cx| {
+                    state_col_down.update(cx, |s, cx| s.move_collection_palette(1, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("ArrowUp").stop_propagation(true),
+                Rc::new(move |_, _, cx| {
+                    state_col_up.update(cx, |s, cx| s.move_collection_palette(-1, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("Enter").stop_propagation(true),
+                Rc::new(move |_, window, cx| {
+                    state_col_enter.update(cx, |s, cx| s.apply_collection_palette(None, cx));
+                    layout_col_enter.update(cx, |l, cx| l.focus_search_input(window, cx));
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::keys(["1", "2", "3", "4", "5"])
+                    .with_mod(false)
+                    .with_alt(false)
+                    .stop_propagation(true),
+                Rc::new(move |ctx, window, cx| {
+                    if let Ok(num) = ctx.key.parse::<usize>()
+                        && (1..=5).contains(&num)
+                    {
+                        state_col_num
+                            .update(cx, |s, cx| s.apply_collection_palette(Some(num - 1), cx));
+                        layout_col_num.update(cx, |l, cx| l.focus_search_input(window, cx));
+                    }
+                }),
+            ),
+            GpuiShortcutBinding::new(
+                ShortcutSpec::any()
+                    .prevent_default(false)
+                    .stop_propagation(true),
+                Rc::new(|_, _, _| {}),
+            ),
+        ];
+        self.collection_palette_capture_handle.sync(
+            collection_palette_bindings,
+            ShortcutOptions {
+                enabled: in_main_layout && collection_palette_open,
+                phase: KeyPhase::Capture,
+                priority: PRIORITY_SYNC_QUEUE_DOCK,
             },
         );
 
@@ -519,7 +610,10 @@ impl ReadyRootView {
 
         layout_bindings.extend([
             GpuiShortcutBinding::new(
-                ShortcutSpec::key("k").with_mod(true).stop_propagation(true),
+                ShortcutSpec::key("k")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| !is_list_route),
                 Rc::new(move |_, window, cx| {
                     layout_for_ctrl_k.update(cx, |l, cx| l.focus_search_input(window, cx));
                 }),
@@ -574,7 +668,10 @@ impl ReadyRootView {
             cx.propagate();
             return;
         }
-        if state.is_bootstrap_blocked() || state.is_filter_palette_open() {
+        if state.is_bootstrap_blocked()
+            || state.is_filter_palette_open()
+            || state.is_collection_palette_open()
+        {
             return;
         }
         // 顶栏是主壳层的一部分，其他编辑控件与输入法合成仍走默认分发。

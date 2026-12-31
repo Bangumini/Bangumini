@@ -20,7 +20,9 @@ use bangumini_core::cache::{
 };
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
-use bangumini_core::models::{NextSeasonBangumiMatch, NextSeasonItem, Subject};
+use bangumini_core::models::{
+    BangumiImage, NextSeasonBangumiMatch, NextSeasonItem, Subject, SubjectType,
+};
 use bangumini_core::traits::ToastRequest;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::base::StyledExt as _;
@@ -34,7 +36,7 @@ use gpui_kit::{
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::app_state::{AppState, Route};
+use crate::app_state::{AppState, CollectionPaletteTarget, Route};
 use crate::components::{SubjectRow, SubjectRowSize, subject_meta, subject_tag};
 use crate::keymap::{
     GpuiShortcutBinding, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
@@ -1455,6 +1457,10 @@ impl NextSeasonPage {
         let state_open = self.app_state.clone();
         let item_open = focused_item.clone();
 
+        let state_palette = self.app_state.clone();
+        let item_palette = focused_item.clone();
+        let weak_palette = cx.entity().downgrade();
+
         let state_enter = self.app_state.clone();
         let item_enter = focused_item;
 
@@ -1464,6 +1470,78 @@ impl NextSeasonPage {
         let weak_down = cx.entity().downgrade();
 
         let bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_palette {
+                        if let Some(bid) = item.bangumi_id {
+                            let title = item.raw_title.clone();
+                            let anilist_id = item.anilist_id;
+                            let preview = weak_palette.upgrade().and_then(|page| {
+                                let entries = page.read(cx).entries.as_ref()?;
+                                let entry = entries.iter().find(|e| e.base.id == anilist_id)?;
+                                let cover = is_useful_image_url(Some(&entry.base.cover))
+                                    .then(|| entry.base.cover.clone())
+                                    .unwrap_or_default();
+                                let date = if entry.base.start_date.year > 0
+                                    && entry.base.start_date.month > 0
+                                    && let Some(day) =
+                                        entry.base.start_date.day.filter(|&d| d > 0)
+                                {
+                                    format!(
+                                        "{:04}-{:02}-{:02}",
+                                        entry.base.start_date.year,
+                                        entry.base.start_date.month,
+                                        day
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                let eps = entry.base.episodes.unwrap_or(0);
+                                Some(Subject {
+                                    id: bid,
+                                    name: if !entry.base.title.native.is_empty() {
+                                        entry.base.title.native.clone()
+                                    } else {
+                                        entry.base.title.romaji.clone()
+                                    },
+                                    name_cn: entry.name_cn.clone().unwrap_or_default(),
+                                    subject_type: SubjectType::Anime,
+                                    images: BangumiImage {
+                                        common: cover.clone(),
+                                        small: cover,
+                                        ..Default::default()
+                                    },
+                                    eps,
+                                    total_episodes: eps,
+                                    date,
+                                    air_weekday: entry.weekday.map(|w| if w == 0 { 7 } else { w }),
+                                    ..Default::default()
+                                })
+                            });
+                            state_palette.update(cx, |state, cx| {
+                                let current_type = state.collection_status(bid);
+                                state.open_collection_palette(
+                                    CollectionPaletteTarget {
+                                        subject_id: bid,
+                                        subject_title: title,
+                                        current_type,
+                                        subject_preview: preview,
+                                    },
+                                    cx,
+                                );
+                            });
+                        } else {
+                            state_palette
+                                .read(cx)
+                                .show_toast(ToastRequest::error("该条目暂未匹配到 Bangumi，无法修改收藏状态"));
+                        }
+                    }
+                }),
+            ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(true)

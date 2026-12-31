@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use async_channel::{Receiver, Sender};
 use bangumini_core::api::{
     AniListClient, BangumiApiError, BangumiClient, BangumiRequestLimiter, DEFAULT_APP_VERSION,
-    ProxyHolder, SearchSubjectsParams, UserCollectionsParams,
+    ProxyHolder, SearchSubjectsParams,
 };
 use bangumini_core::auth::{AuthDiagnosticsLogger, AuthEvent, AuthSessionManager};
 use bangumini_core::cache::{
@@ -159,6 +159,24 @@ pub struct FilterPaletteConfig {
     pub title: &'static str,
     pub current_value: String,
     pub options: Vec<FilterPaletteOption>,
+}
+
+/// 收藏状态命令面板选项（与详情页 `Ctrl+K` 保持一致）。
+pub const COLLECTION_PALETTE_OPTIONS: [(CollectionType, &str, &str); 5] = [
+    (CollectionType::Wish, "想看", "1"),
+    (CollectionType::Collect, "看过", "2"),
+    (CollectionType::Doing, "在看", "3"),
+    (CollectionType::OnHold, "搁置", "4"),
+    (CollectionType::Dropped, "抛弃", "5"),
+];
+
+/// 列表页 `Ctrl+K` 收藏状态命令面板的目标条目上下文。
+#[derive(Debug, Clone)]
+pub struct CollectionPaletteTarget {
+    pub subject_id: u64,
+    pub subject_title: String,
+    pub current_type: Option<CollectionType>,
+    pub subject_preview: Option<Subject>,
 }
 
 /// UI 通知应用壳层 (`bangumini-app`) 执行的平台命令。
@@ -459,6 +477,8 @@ pub struct AppState {
     sync_queue_expanded: bool,
     filter_palette_open: bool,
     filter_palette_index: usize,
+    collection_palette_target: Option<CollectionPaletteTarget>,
+    collection_palette_index: usize,
     proxy_modal_open: bool,
     fetching_count: usize,
     active_fetch_labels: Vec<&'static str>,
@@ -818,6 +838,8 @@ impl AppState {
             sync_queue_expanded: false,
             filter_palette_open: false,
             filter_palette_index: 0,
+            collection_palette_target: None,
+            collection_palette_index: 2,
             proxy_modal_open: false,
             fetching_count: 0,
             active_fetch_labels: Vec::new(),
@@ -1179,6 +1201,7 @@ impl AppState {
             self.airing_offsets.clear();
             self.queue_snapshot.clear();
             self.sync_queue_expanded = false;
+            self.collection_palette_target = None;
             if let Ok(mut cache) = self.synced_collections_cache.lock() {
                 cache.clear();
             }
@@ -1424,6 +1447,7 @@ impl AppState {
             self.route_params = p;
         }
         self.filter_palette_open = false;
+        self.collection_palette_target = None;
         cx.notify();
     }
 
@@ -1437,6 +1461,7 @@ impl AppState {
         };
         self.filter_palette_open = false;
         self.filter_palette_index = 0;
+        self.collection_palette_target = None;
         cx.notify();
     }
 
@@ -1711,10 +1736,114 @@ impl AppState {
                 .iter()
                 .position(|o| o.value == cfg.current_value)
                 .unwrap_or(0);
+            self.collection_palette_target = None;
             self.filter_palette_index = idx;
             self.filter_palette_open = true;
             cx.notify();
         }
+    }
+
+    pub fn is_collection_palette_open(&self) -> bool {
+        self.collection_palette_target.is_some()
+    }
+
+    pub fn collection_palette_target(&self) -> Option<&CollectionPaletteTarget> {
+        self.collection_palette_target.as_ref()
+    }
+
+    pub fn collection_palette_index(&self) -> usize {
+        self.collection_palette_index
+    }
+
+    pub fn open_collection_palette(
+        &mut self,
+        target: CollectionPaletteTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.username().is_empty() {
+            self.show_toast(ToastRequest::error("无法获取用户信息，请重新登录后重试"));
+            return;
+        }
+        let current = self
+            .collection_status(target.subject_id)
+            .or(target.current_type)
+            .unwrap_or(CollectionType::Doing);
+        let idx = COLLECTION_PALETTE_OPTIONS
+            .iter()
+            .position(|(t, _, _)| *t == current)
+            .unwrap_or(2);
+        self.filter_palette_open = false;
+        self.collection_palette_index = idx;
+        self.collection_palette_target = Some(target);
+        cx.notify();
+    }
+
+    pub fn close_collection_palette(&mut self, cx: &mut Context<Self>) {
+        if self.collection_palette_target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn move_collection_palette(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.collection_palette_target.is_none() {
+            return;
+        }
+        let max_idx = COLLECTION_PALETTE_OPTIONS.len() - 1;
+        let next =
+            (self.collection_palette_index as isize + delta).clamp(0, max_idx as isize) as usize;
+        if next != self.collection_palette_index {
+            self.collection_palette_index = next;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_collection_palette(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(target) = self.collection_palette_target.take() else {
+            return;
+        };
+        let target_idx = index.unwrap_or(self.collection_palette_index);
+        let Some(&(next_type, label, _)) = COLLECTION_PALETTE_OPTIONS.get(target_idx) else {
+            cx.notify();
+            return;
+        };
+        let username = self.username().to_string();
+        if username.is_empty() {
+            self.show_toast(ToastRequest::error("无法获取用户信息，请重新登录后重试"));
+            cx.notify();
+            return;
+        }
+        if let Some(subject) = target.subject_preview
+            && self
+                .db
+                .read_cached_subject(target.subject_id)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            let _ = self.db.write_cached_subject_preview(subject);
+        }
+        let previous_type = self
+            .collection_status(target.subject_id)
+            .or(target.current_type);
+        let res = self.enqueue_set_collection_type(
+            SetCollectionTypeTaskPayload {
+                username,
+                subject_id: target.subject_id,
+                subject_title: target.subject_title,
+                previous_type,
+                next_type,
+            },
+            cx,
+        );
+        match res {
+            Ok(_) => {
+                self.show_toast(ToastRequest::success(format!("已设为「{label}」")));
+            }
+            Err(_) => {
+                self.show_toast(ToastRequest::error("后台任务创建失败，请稍后重试"));
+            }
+        }
+        cx.notify();
     }
 
     pub fn toggle_filter_palette(&mut self, cx: &mut Context<Self>) {
@@ -2224,21 +2353,9 @@ impl AppState {
                         let mut removed_cnt = 0usize;
                         let mut next_page: Option<PagedResponse<UserCollection>> = None;
 
-                        let network = if collection_type == CollectionType::Doing {
-                            client
-                                .get_all_user_collections(&uname, Some(CollectionType::Doing))
-                                .await
-                        } else {
-                            client
-                                .get_user_collections(&UserCollectionsParams {
-                                    username: uname.clone(),
-                                    subject_type: None,
-                                    collection_type: Some(collection_type),
-                                    limit: Some(100),
-                                    offset: None,
-                                })
-                                .await
-                        };
+                        let network = client
+                            .get_all_user_collections(&uname, Some(collection_type))
+                            .await;
                         match network {
                             Ok(mut page) if bg_auth.auth_session_revision() == revision => {
                                 backfill_total_episodes_from_cache(&db, &mut page.data);
@@ -2267,8 +2384,7 @@ impl AppState {
                                     &uname,
                                     collection_type,
                                 );
-                                let complete = collection_type == CollectionType::Doing;
-                                let diff = diff_collection_list(baseline.as_ref(), &merged, complete);
+                                let diff = diff_collection_list(baseline.as_ref(), &merged, true);
                                 changed_cnt = diff.changed_ids.len();
                                 added_cnt = diff.added_ids.len();
                                 removed_cnt = diff.removed_ids.len();
@@ -2286,9 +2402,7 @@ impl AppState {
                                     let previews: Vec<Subject> =
                                         persistable.iter().map(|c| c.subject.clone()).collect();
                                     let _ = db.write_cached_subject_previews(&previews);
-                                    for item in &persistable {
-                                        let _ = db.write_cached_collection(&uname, item);
-                                    }
+                                    let _ = db.write_cached_collections(&uname, &persistable);
                                 }
                                 if diff.changed {
                                     let _ = db.write_cached_value(&cache_key, &diff.data);
@@ -3204,6 +3318,8 @@ impl AppState {
             sync_queue_expanded: false,
             filter_palette_open: false,
             filter_palette_index: 0,
+            collection_palette_target: None,
+            collection_palette_index: 2,
             proxy_modal_open: false,
             fetching_count: 0,
             active_fetch_labels: Vec::new(),

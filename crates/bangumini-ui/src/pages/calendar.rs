@@ -18,7 +18,7 @@ use bangumini_core::domain::airing_offset::{AiringOffsets, apply_calendar_airing
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
 use bangumini_core::domain::sort_collections::{get_today_bangumi_weekday, weekday_cn};
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
-use bangumini_core::models::{CalendarItem, SubjectSmall};
+use bangumini_core::models::{CalendarItem, Subject, SubjectSmall};
 use bangumini_core::traits::ToastRequest;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -29,7 +29,7 @@ use gpui_kit::{
     px, transparent_black,
 };
 
-use crate::app_state::{AppState, Route};
+use crate::app_state::{AppState, CollectionPaletteTarget, Route};
 use crate::components::{SubjectRow, SubjectRowSize, subject_tag};
 use crate::keymap::{
     GpuiShortcutBinding, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
@@ -605,6 +605,9 @@ impl CalendarPage {
         let state_open = self.app_state.clone();
         let item_open = focused_item.clone();
 
+        let weak_palette = cx.entity().downgrade();
+        let item_palette = focused_item.clone();
+
         let state_enter = self.app_state.clone();
         let item_enter = focused_item;
 
@@ -616,6 +619,37 @@ impl CalendarPage {
         let current_day_snapshot = self.current_day;
 
         let bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("k")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_palette {
+                        let sid = item.id;
+                        let title = item.raw_title.clone();
+                        let _ = weak_palette.update(cx, |this, cx| {
+                            let preview = this
+                                .flat_items
+                                .iter()
+                                .find(|e| e.subject.id == sid)
+                                .map(|e| Subject::from(&e.subject));
+                            this.app_state.update(cx, |state, cx| {
+                                let current_type = state.collection_status(sid);
+                                state.open_collection_palette(
+                                    CollectionPaletteTarget {
+                                        subject_id: sid,
+                                        subject_title: title,
+                                        current_type,
+                                        subject_preview: preview,
+                                    },
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                }),
+            ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("Enter")
                     .with_mod(true)
