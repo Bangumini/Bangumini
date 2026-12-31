@@ -85,6 +85,27 @@ mod tests {
         let match_json = r#"{"query":"Frieren","bangumiId":400602,"nameCn":"葬送的芙莉莲"}"#;
         let matched: NextSeasonBangumiMatch = serde_json::from_str(match_json).unwrap();
         assert_eq!(matched.bangumi_id, Some(400602));
+        assert_eq!(matched.confidence, NextSeasonMatchConfidence::High);
+        assert!(matched.candidates.is_empty());
+
+        let low_match = NextSeasonBangumiMatch {
+            query: "Test".into(),
+            bangumi_id: Some(123),
+            name_cn: Some("测试".into()),
+            confidence: NextSeasonMatchConfidence::Low,
+            candidates: vec![NextSeasonBangumiCandidate {
+                id: 123,
+                name: "Test".into(),
+                name_cn: "测试".into(),
+                date: "2027-01-01".into(),
+                cover: "https://lain.bgm.tv/pic/cover/c/a.jpg".into(),
+                similarity_pct: 74,
+            }],
+        };
+        let encoded = serde_json::to_string(&low_match).unwrap();
+        let decoded: NextSeasonBangumiMatch = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, low_match);
+        assert_eq!(decoded.candidates[0].display_name(), "测试");
     }
 
     #[test]

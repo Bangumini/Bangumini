@@ -3,6 +3,7 @@
 pub mod airing_offset_control;
 pub mod airing_offset_sync_bootstrap;
 pub mod airing_offset_sync_settings;
+pub mod bangumi_match_modal;
 pub mod cached_image;
 pub mod custom_select;
 pub mod fetch_indicator;
@@ -20,6 +21,7 @@ use gpui_kit::{AnyElement, IntoElement, ParentElement, Styled, px};
 pub use airing_offset_control::AiringOffsetControl;
 pub use airing_offset_sync_bootstrap::AiringOffsetSyncBootstrap;
 pub use airing_offset_sync_settings::AiringOffsetSyncSettings;
+pub use bangumi_match_modal::BangumiMatchModal;
 pub use cached_image::CachedImage;
 pub use custom_select::{CustomSelect, CustomSelectButton, CustomSelectField, SelectOption};
 pub use fetch_indicator::FetchIndicator;

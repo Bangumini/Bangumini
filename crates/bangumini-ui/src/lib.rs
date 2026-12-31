@@ -24,8 +24,8 @@ use gpui_kit::{
 
 use crate::app_state::{AppSignalBridge, AppState, Route, ShellAction};
 use crate::components::{
-    AiringOffsetSyncBootstrap, LayoutView, ProxyModal, SyncQueueDock, UpdatePrompt,
-    WindowPinToggle, corner_stack,
+    AiringOffsetSyncBootstrap, BangumiMatchModal, LayoutView, ProxyModal, SyncQueueDock,
+    UpdatePrompt, WindowPinToggle, corner_stack,
 };
 use crate::keymap::{
     GpuiShortcutBinding, KeyPhase, PRIORITY_BOOTSTRAP_BARRIER, PRIORITY_LAYOUT,
@@ -60,6 +60,7 @@ struct ShellShortcutKey {
     proxy_open: bool,
     palette_open: bool,
     collection_palette_open: bool,
+    match_picker_open: bool,
     is_search_route: bool,
     is_list_route: bool,
     in_main_layout: bool,
@@ -89,6 +90,7 @@ struct ReadyRootView {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     last_route: Route,
+    was_match_picker_open: bool,
     last_shortcut_key: Option<ShellShortcutKey>,
     layout: Entity<LayoutView>,
     bootstrap: Entity<AiringOffsetSyncBootstrap>,
@@ -96,6 +98,7 @@ struct ReadyRootView {
     sync_queue_dock: Entity<SyncQueueDock>,
     update_prompt: Entity<UpdatePrompt>,
     proxy_modal: Entity<ProxyModal>,
+    bangumi_match_modal: Entity<BangumiMatchModal>,
     login_page: Entity<LoginPage>,
     collections_page: Entity<CollectionsPage>,
     calendar_page: Entity<CalendarPage>,
@@ -167,11 +170,16 @@ impl BanguminiRootView {
             };
             let next_route = state_ent.read(cx).route().clone();
             let collection_palette_open = state_ent.read(cx).is_collection_palette_open();
+            let match_picker_open = state_ent.read(cx).is_bangumi_match_picker_open();
+            let match_picker_just_closed = ready.was_match_picker_open && !match_picker_open;
+            ready.was_match_picker_open = match_picker_open;
             if should_reset_focus_on_route_change(&ready.last_route, &next_route)
                 || collection_palette_open
             {
                 // Settings / Login / SubjectDetail 会卸载顶部 search_input，打开收藏状态面板时也需释放输入框焦点避免数字键 1-5 误输入
                 ready.focus_handle.focus(window, cx);
+            } else if match_picker_just_closed && ready.allows_default_search_focus(window, cx) {
+                ready.focus_search_input(window, cx);
             }
             ready.last_route = next_route;
             ready.restore_search_focus(window, cx);
@@ -195,6 +203,7 @@ impl BanguminiRootView {
         let sync_queue_dock = cx.new(|cx| SyncQueueDock::new(app_state.clone(), cx));
         let update_prompt = cx.new(|cx| UpdatePrompt::new(app_state.clone(), cx));
         let proxy_modal = cx.new(|cx| ProxyModal::new(app_state.clone(), window, cx));
+        let bangumi_match_modal = cx.new(|cx| BangumiMatchModal::new(app_state.clone(), window, cx));
 
         let login_page = cx.new(|cx| LoginPage::new(app_state.clone(), cx));
         let collections_page = cx.new(|cx| CollectionsPage::new(app_state.clone(), cx));
@@ -208,6 +217,7 @@ impl BanguminiRootView {
             app_state,
             focus_handle,
             last_route,
+            was_match_picker_open: false,
             last_shortcut_key: None,
             layout,
             bootstrap,
@@ -215,6 +225,7 @@ impl BanguminiRootView {
             sync_queue_dock,
             update_prompt,
             proxy_modal,
+            bangumi_match_modal,
             login_page,
             collections_page,
             calendar_page,
@@ -282,6 +293,7 @@ impl ReadyRootView {
             && !state.is_proxy_modal_open()
             && !state.is_filter_palette_open()
             && !state.is_collection_palette_open()
+            && !state.is_bangumi_match_picker_open()
             && !state.is_sync_queue_expanded()
             && !state.is_hotkey_recording()
             && gpui_kit::base::active_focus_trap(window, cx).is_none()
@@ -309,6 +321,7 @@ impl ReadyRootView {
         let proxy_open = state_ref.is_proxy_modal_open();
         let palette_open = state_ref.is_filter_palette_open();
         let collection_palette_open = state_ref.is_collection_palette_open();
+        let match_picker_open = state_ref.is_bangumi_match_picker_open();
         let is_search_route = *state_ref.route() == Route::Search;
         let is_list_route = matches!(
             state_ref.route(),
@@ -323,6 +336,7 @@ impl ReadyRootView {
             proxy_open,
             palette_open,
             collection_palette_open,
+            match_picker_open,
             is_search_route,
             is_list_route,
             in_main_layout,
@@ -433,7 +447,11 @@ impl ReadyRootView {
         self.layout_capture_handle.sync(
             capture_bindings,
             ShortcutOptions {
-                enabled: in_main_layout && !palette_open && !collection_palette_open && !proxy_open,
+                enabled: in_main_layout
+                    && !palette_open
+                    && !collection_palette_open
+                    && !match_picker_open
+                    && !proxy_open,
                 phase: KeyPhase::Capture,
                 priority: PRIORITY_LAYOUT,
             },
@@ -651,7 +669,7 @@ impl ReadyRootView {
         self.layout_shortcut_handle.sync(
             layout_bindings,
             ShortcutOptions {
-                enabled: in_main_layout,
+                enabled: in_main_layout && !match_picker_open,
                 phase: KeyPhase::Bubble,
                 priority: PRIORITY_LAYOUT,
             },
@@ -671,6 +689,7 @@ impl ReadyRootView {
         if state.is_bootstrap_blocked()
             || state.is_filter_palette_open()
             || state.is_collection_palette_open()
+            || state.is_bangumi_match_picker_open()
         {
             return;
         }
@@ -853,6 +872,7 @@ impl Render for BanguminiRootView {
                         .size_full()
                         .child(wrapped)
                         .child(ready.proxy_modal.clone())
+                        .child(ready.bangumi_match_modal.clone())
                         .child(ready.pin_toggle.clone())
                         .into_any_element()
                 };

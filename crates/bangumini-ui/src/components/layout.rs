@@ -635,9 +635,19 @@ impl LayoutView {
                 key_hint("Ctrl+R", "同步刷新"),
                 key_hint("Ctrl+O", "浏览器打开"),
             ],
-            Route::Calendar | Route::NextSeason => vec![
+            Route::Calendar => vec![
                 key_hint("↵", "打开"),
                 key_hint("Ctrl+K", "收藏状态"),
+                key_hint("Ctrl+↵", "复制名称"),
+                key_hint("↑↓", "选择"),
+                key_hint("←→", "切星期"),
+                key_hint("Ctrl+↑↓", "切标签"),
+                key_hint("Ctrl+O", "浏览器打开"),
+            ],
+            Route::NextSeason => vec![
+                key_hint("↵", "打开"),
+                key_hint("Ctrl+K", "收藏状态"),
+                key_hint("Ctrl+M", "手动匹配"),
                 key_hint("Ctrl+↵", "复制名称"),
                 key_hint("↑↓", "选择"),
                 key_hint("←→", "切星期"),

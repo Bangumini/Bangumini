@@ -21,7 +21,8 @@ use bangumini_core::cache::{
 use bangumini_core::domain::pinyin_keywords::build_subject_keywords;
 use bangumini_core::domain::subject_title_copy::get_subject_title_for_copy;
 use bangumini_core::models::{
-    BangumiImage, NextSeasonBangumiMatch, NextSeasonItem, Subject, SubjectType,
+    BangumiImage, NextSeasonBangumiCandidate, NextSeasonBangumiMatch, NextSeasonItem,
+    NextSeasonMatchConfidence, Subject, SubjectType,
 };
 use bangumini_core::traits::ToastRequest;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
@@ -29,23 +30,23 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, label::Label, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
     px, transparent_black,
 };
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::app_state::{AppState, CollectionPaletteTarget, Route};
+use crate::app_state::{AppState, BangumiMatchPickerTarget, CollectionPaletteTarget, Route};
 use crate::components::{SubjectRow, SubjectRowSize, subject_meta, subject_tag};
 use crate::keymap::{
     GpuiShortcutBinding, KeyPhase, PRIORITY_PAGE, ShortcutOptions,
     ShortcutRegistrationHandle, ShortcutSpec,
 };
-use crate::theme::{RADIUS_ROW, RaycastTokens};
+use crate::theme::{RADIUS_ROW, RaycastTokens, hex, hex_alpha};
 
 const NEXT_SEASON_BASE_CACHE_PREFIX: &str = "next-season-base-v2-";
-const NEXT_SEASON_MATCH_CACHE_PREFIX: &str = "next-season-match-v2-";
+const NEXT_SEASON_MATCH_CACHE_PREFIX: &str = "next-season-match-v3-";
 const LEGACY_SQLITE_NEXT_SEASON_CACHE_PREFIX: &str = "next-season-";
 const NEXT_SEASON_BASE_CACHE_TTL_MS: i64 = 1000 * 60 * 60 * 24;
 const NEXT_SEASON_BANGUMI_MATCH_TTL_MS: i64 = 1000 * 60 * 60 * 24 * 30;
@@ -53,6 +54,10 @@ const NEXT_SEASON_BANGUMI_MISS_TTL_MS: i64 = 1000 * 60 * 60 * 24 * 3;
 const NEXT_SEASON_MATCH_CONCURRENCY: usize = 2;
 const NEXT_SEASON_MATCH_DELAY_MS: u64 = 250;
 const NEXT_SEASON_STALE_TIME_MS: i64 = 5 * 60 * 1000;
+const AUTO_MATCH_MIN_SIMILARITY: f64 = 0.65;
+const HIGH_CONFIDENCE_SIMILARITY: f64 = 0.85;
+const AMBIGUOUS_SCORE_MARGIN: f64 = 0.08;
+const MAX_STORED_CANDIDATES: usize = 6;
 
 /// 分页标识：`0..=6`（周日..周六）、`Tba`（未定）、`NonTv`（非TV）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +121,9 @@ pub struct SeasonEntry {
     pub weekday: Option<u8>,
     pub name_cn: Option<String>,
     pub bangumi_id: Option<u64>,
+    pub confidence: NextSeasonMatchConfidence,
+    pub match_resolved: bool,
+    pub candidates: Vec<NextSeasonBangumiCandidate>,
 }
 
 impl SeasonEntry {
@@ -158,8 +166,12 @@ fn legacy_cache_key_for(season_year: u32, season: &str) -> String {
     format!("{LEGACY_SQLITE_NEXT_SEASON_CACHE_PREFIX}{season_year}-{season}")
 }
 
-fn match_cache_key_for(anilist_id: u64) -> String {
+pub(crate) fn next_season_match_cache_key(anilist_id: u64) -> String {
     format!("{NEXT_SEASON_MATCH_CACHE_PREFIX}{anilist_id}")
+}
+
+fn match_cache_key_for(anilist_id: u64) -> String {
+    next_season_match_cache_key(anilist_id)
 }
 
 /// 计算条目对应的 UTC 星期（`0`=周日 .. `6`=周六），无有效日期返回 `None`。
@@ -431,6 +443,8 @@ fn migrate_legacy_next_season_cache(
                 query: entry.base.title.native.clone(),
                 bangumi_id: entry.bangumi_id,
                 name_cn: entry.name_cn.clone(),
+                confidence: NextSeasonMatchConfidence::High,
+                candidates: Vec::new(),
             };
             let _ = db.write_cached_value(&match_cache_key_for(entry.base.id), &m);
         }
@@ -609,9 +623,176 @@ fn is_candidate_date_eligible(candidate_date: &str, min_air_date: &str, allow_em
     allow_empty
 }
 
+/// 计算单个 Bangumi 候选条目与 AniList 原名/罗马音标题的最佳相似度（`0.0..=1.0`）。
+pub(crate) fn score_subject_against_queries(
+    query_native: &str,
+    query_romaji: &str,
+    subject: &Subject,
+) -> f64 {
+    let mut score = title_pair_score(query_native, &subject.name);
+    if !subject.name_cn.is_empty() {
+        score = score.max(title_pair_score(query_native, &subject.name_cn));
+    }
+    if !query_romaji.is_empty() {
+        score = score.max(title_pair_score(query_romaji, &subject.name));
+        if !subject.name_cn.is_empty() {
+            score = score.max(title_pair_score(query_romaji, &subject.name_cn));
+        }
+    }
+    score
+}
+
+/// 将 Bangumi `Subject` 转换为可缓存与展示的候选条目摘要。
+pub(crate) fn subject_to_bangumi_candidate(
+    subject: &Subject,
+    query_native: &str,
+    query_romaji: &str,
+) -> NextSeasonBangumiCandidate {
+    let score = score_subject_against_queries(query_native, query_romaji, subject);
+    let similarity_pct = (score * 100.0).round().clamp(0.0, 100.0) as u8;
+    let cover = get_preferred_subject_cover_url(&subject.images)
+        .unwrap_or_default()
+        .to_string();
+    NextSeasonBangumiCandidate {
+        id: subject.id,
+        name: subject.name.clone(),
+        name_cn: subject.name_cn.clone(),
+        date: subject.date.clone(),
+        cover,
+        similarity_pct,
+    }
+}
+
+/// Bangumi 候选评估结果（包含自动选中项、置信度分级以及排序后的候选列表）。
+#[derive(Debug, Clone)]
+struct BangumiMatchEvaluation<'a> {
+    matched: Option<&'a Subject>,
+    confidence: NextSeasonMatchConfidence,
+    candidates: Vec<NextSeasonBangumiCandidate>,
+}
+
+/// 综合评估 Bangumi 搜索候选，给出自动匹配结果、置信度与可供用户手动选择的排序候选列表：
+/// - 仅在日期合规且标题相似度 `>= 0.65` 时自动选中；
+/// - 相似度 `>= 0.85` 且不存在相近次优项（分差 `< 0.08` 且最高分 `< 0.95`）时判为 `High`；
+/// - 其余情况（中等相似度 `0.65..0.85`、多候选歧义、或未达阈值但存在候选）均判为 `Low`，并保留候选列表供用户手动确认或改选。
+fn evaluate_bangumi_candidates<'a>(
+    query_native: &str,
+    query_romaji: &str,
+    min_air_date: &str,
+    candidates: &'a [Subject],
+    allow_empty_date: bool,
+) -> BangumiMatchEvaluation<'a> {
+    struct ScoredCandidate<'a> {
+        subject: &'a Subject,
+        score: f64,
+        strict_date_ok: bool,
+        auto_date_ok: bool,
+        has_date: bool,
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut scored: Vec<ScoredCandidate<'a>> = Vec::with_capacity(candidates.len());
+
+    for subject in candidates {
+        if !seen_ids.insert(subject.id) {
+            continue;
+        }
+        let score = score_subject_against_queries(query_native, query_romaji, subject);
+        let strict_date_ok = is_candidate_date_eligible(&subject.date, min_air_date, false);
+        let auto_date_ok = is_candidate_date_eligible(&subject.date, min_air_date, allow_empty_date);
+        let has_date = !subject.date.trim().is_empty();
+        scored.push(ScoredCandidate {
+            subject,
+            score,
+            strict_date_ok,
+            auto_date_ok,
+            has_date,
+        });
+    }
+
+    // 排序优先级：自动合规且达标 > 日期窗口内 > 相似度降序 > 有明确日期 > ID 升序
+    scored.sort_by(|a, b| {
+        let a_auto = a.auto_date_ok && a.score >= AUTO_MATCH_MIN_SIMILARITY;
+        let b_auto = b.auto_date_ok && b.score >= AUTO_MATCH_MIN_SIMILARITY;
+        let a_tier: u8 = if a_auto && a.strict_date_ok {
+            3
+        } else if a_auto {
+            2
+        } else if a.strict_date_ok || a.auto_date_ok {
+            1
+        } else {
+            0
+        };
+        let b_tier: u8 = if b_auto && b.strict_date_ok {
+            3
+        } else if b_auto {
+            2
+        } else if b.strict_date_ok || b.auto_date_ok {
+            1
+        } else {
+            0
+        };
+        b_tier
+            .cmp(&a_tier)
+            .then_with(|| {
+                let a_tie = a.score + if a.has_date { 0.001 } else { 0.0 };
+                let b_tie = b.score + if b.has_date { 0.001 } else { 0.0 };
+                b_tie
+                    .partial_cmp(&a_tie)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.subject.id.cmp(&b.subject.id))
+    });
+
+    let eligible: Vec<&ScoredCandidate<'a>> = scored
+        .iter()
+        .filter(|item| item.auto_date_ok && item.score >= AUTO_MATCH_MIN_SIMILARITY)
+        .collect();
+
+    let (matched, confidence) = if let Some(best) = eligible.first() {
+        let ambiguous = eligible.get(1).is_some_and(|second| {
+            best.score < 0.95 && (best.score - second.score).abs() < AMBIGUOUS_SCORE_MARGIN
+        });
+        let conf = if best.score >= HIGH_CONFIDENCE_SIMILARITY && !ambiguous {
+            NextSeasonMatchConfidence::High
+        } else {
+            NextSeasonMatchConfidence::Low
+        };
+        (Some(best.subject), conf)
+    } else {
+        (None, NextSeasonMatchConfidence::Low)
+    };
+
+    let stored_candidates: Vec<NextSeasonBangumiCandidate> = scored
+        .into_iter()
+        .take(MAX_STORED_CANDIDATES)
+        .map(|item| {
+            let similarity_pct = (item.score * 100.0).round().clamp(0.0, 100.0) as u8;
+            let cover = get_preferred_subject_cover_url(&item.subject.images)
+                .unwrap_or_default()
+                .to_string();
+            NextSeasonBangumiCandidate {
+                id: item.subject.id,
+                name: item.subject.name.clone(),
+                name_cn: item.subject.name_cn.clone(),
+                date: item.subject.date.clone(),
+                cover,
+                similarity_pct,
+            }
+        })
+        .collect();
+
+    BangumiMatchEvaluation {
+        matched,
+        confidence,
+        candidates: stored_candidates,
+    }
+}
+
 /// 从 Bangumi 搜索候选中挑选最可靠的匹配条目：
 /// - 拒绝早于 `min_air_date` 的老番/前作；
 /// - 要求标题相似度达到阈值（防止无关模糊搜索结果污染名称与条目 ID）。
+#[cfg(test)]
 fn pick_best_bangumi_match<'a>(
     query_native: &str,
     query_romaji: &str,
@@ -619,35 +800,14 @@ fn pick_best_bangumi_match<'a>(
     candidates: &'a [Subject],
     allow_empty_date: bool,
 ) -> Option<&'a Subject> {
-    const MIN_TITLE_SIMILARITY: f64 = 0.65;
-    let mut best: Option<(f64, &'a Subject)> = None;
-
-    for subject in candidates {
-        if !is_candidate_date_eligible(&subject.date, min_air_date, allow_empty_date) {
-            continue;
-        }
-        let mut score = title_pair_score(query_native, &subject.name);
-        if !subject.name_cn.is_empty() {
-            score = score.max(title_pair_score(query_native, &subject.name_cn));
-        }
-        if !query_romaji.is_empty() {
-            score = score.max(title_pair_score(query_romaji, &subject.name));
-        }
-        if score < MIN_TITLE_SIMILARITY {
-            continue;
-        }
-        // 同分优先有明确播出日期的条目
-        let tie_break_score = if !subject.date.trim().is_empty() {
-            score + 0.001
-        } else {
-            score
-        };
-        if best.is_none_or(|(best_score, _)| tie_break_score > best_score) {
-            best = Some((tie_break_score, subject));
-        }
-    }
-
-    best.map(|(_, subject)| subject)
+    evaluate_bangumi_candidates(
+        query_native,
+        query_romaji,
+        min_air_date,
+        candidates,
+        allow_empty_date,
+    )
+    .matched
 }
 
 async fn fetch_bangumi_match(
@@ -655,14 +815,18 @@ async fn fetch_bangumi_match(
     item: &NextSeasonItem,
     min_air_date: &str,
 ) -> Result<(NextSeasonBangumiMatch, Option<Subject>), String> {
+    let native = item.title.native.trim();
+    let romaji = item.title.romaji.trim();
+    let primary_query = if !native.is_empty() { native } else { romaji };
     let query = item.title.native.clone();
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    if primary_query.is_empty() {
         return Ok((
             NextSeasonBangumiMatch {
                 query,
                 bangumi_id: None,
                 name_cn: None,
+                confidence: NextSeasonMatchConfidence::Low,
+                candidates: Vec::new(),
             },
             None,
         ));
@@ -671,48 +835,54 @@ async fn fetch_bangumi_match(
     // 第一阶段：按相关度搜索 + 播出日期窗口过滤，避免前作/老番抢占首位
     let dated_resp = client
         .search_subjects(&SearchSubjectsParams {
-            keyword: trimmed.to_string(),
+            keyword: primary_query.to_string(),
             sort: Some(SearchSort::Match),
             subject_types: vec![2],
             air_date: vec![format!(">={min_air_date}")],
-            limit: Some(5),
+            limit: Some(8),
             offset: None,
         })
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut matched = pick_best_bangumi_match(
-        trimmed,
-        item.title.romaji.trim(),
-        min_air_date,
-        &dated_resp.data,
-        false,
-    )
-    .cloned();
-
-    // 第二阶段：仅当日期窗口无命中时回退一次无日期过滤搜索，以兼容 Bangumi 尚未填日期的 TBA 新条目
-    if matched.is_none() {
-        let fallback_resp = client
-            .search_subjects(&SearchSubjectsParams {
-                keyword: trimmed.to_string(),
-                sort: Some(SearchSort::Match),
-                subject_types: vec![2],
-                air_date: Vec::new(),
-                limit: Some(5),
-                offset: None,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        matched = pick_best_bangumi_match(
-            trimmed,
-            item.title.romaji.trim(),
-            min_air_date,
-            &fallback_resp.data,
-            true,
-        )
-        .cloned();
+    let stage1 = evaluate_bangumi_candidates(native, romaji, min_air_date, &dated_resp.data, false);
+    if stage1.confidence == NextSeasonMatchConfidence::High
+        && let Some(matched) = stage1.matched.cloned()
+    {
+        let result = NextSeasonBangumiMatch {
+            query,
+            bangumi_id: Some(matched.id),
+            name_cn: Some(if !matched.name_cn.is_empty() {
+                matched.name_cn.clone()
+            } else {
+                matched.name.clone()
+            }),
+            confidence: NextSeasonMatchConfidence::High,
+            candidates: stage1.candidates,
+        };
+        return Ok((result, Some(matched)));
     }
 
+    // 第二阶段：第一阶段非高置信度时补充一次无日期过滤搜索，兼容 TBA 无日期新条目或分季合并条目，
+    // 并将两阶段候选合并去重后交由评估器排序，供低置信度时用户手动挑选。
+    let mut merged_subjects = dated_resp.data;
+    if let Ok(fallback_resp) = client
+        .search_subjects(&SearchSubjectsParams {
+            keyword: primary_query.to_string(),
+            sort: Some(SearchSort::Match),
+            subject_types: vec![2],
+            air_date: Vec::new(),
+            limit: Some(8),
+            offset: None,
+        })
+        .await
+    {
+        merged_subjects.extend(fallback_resp.data);
+    }
+
+    let final_eval =
+        evaluate_bangumi_candidates(native, romaji, min_air_date, &merged_subjects, true);
+    let matched = final_eval.matched.cloned();
     let result = NextSeasonBangumiMatch {
         query,
         bangumi_id: matched.as_ref().map(|s| s.id),
@@ -723,6 +893,8 @@ async fn fetch_bangumi_match(
                 s.name.clone()
             }
         }),
+        confidence: final_eval.confidence,
+        candidates: final_eval.candidates,
     };
     Ok((result, matched))
 }
@@ -746,18 +918,24 @@ async fn resolve_next_season_entries(
             .ok()
             .flatten();
         let payload = cached.as_ref().map(|c| c.payload.clone());
+        let is_manual = payload
+            .as_ref()
+            .is_some_and(|p| p.confidence == NextSeasonMatchConfidence::Manual);
         let ttl_ms = if payload.as_ref().is_some_and(|p| p.bangumi_id.is_some()) {
             NEXT_SEASON_BANGUMI_MATCH_TTL_MS
         } else {
             NEXT_SEASON_BANGUMI_MISS_TTL_MS
         };
-        let stale = cached
-            .as_ref()
-            .is_none_or(|c| is_cache_stale(c.updated_at, ttl_ms, now_ms));
-        let title_changed_without_match = payload.as_ref().is_some_and(|p| {
-            p.bangumi_id.is_none() && p.query != item.title.native
-        });
-        let should_refresh = payload.is_none() || stale || title_changed_without_match;
+        let stale = !is_manual
+            && cached
+                .as_ref()
+                .is_none_or(|c| is_cache_stale(c.updated_at, ttl_ms, now_ms));
+        let title_changed_without_match = !is_manual
+            && payload
+                .as_ref()
+                .is_some_and(|p| p.bangumi_id.is_none() && p.query != item.title.native);
+        let should_refresh =
+            !is_manual && (payload.is_none() || stale || title_changed_without_match);
 
         matches.push(payload.clone());
         if should_refresh {
@@ -791,9 +969,21 @@ async fn resolve_next_season_entries(
                         if let Some(subject) = matched_subject {
                             let _ = db_clone.write_cached_subject_preview(subject);
                         }
-                        let _ = db_clone
-                            .write_cached_value(&match_cache_key_for(item.id), &next_match);
-                        Some(next_match)
+                        // 二次防线：若后台匹配期间用户手动保存了选择，绝不覆盖手动记录
+                        let key = match_cache_key_for(item.id);
+                        let latest_manual = db_clone
+                            .read_cached_value::<NextSeasonBangumiMatch>(&key)
+                            .ok()
+                            .flatten()
+                            .filter(|existing| {
+                                existing.confidence == NextSeasonMatchConfidence::Manual
+                            });
+                        if let Some(manual) = latest_manual {
+                            Some(manual)
+                        } else {
+                            let _ = db_clone.write_cached_value(&key, &next_match);
+                            Some(next_match)
+                        }
                     }
                     Err(_) => fallback,
                 };
@@ -829,6 +1019,11 @@ async fn resolve_next_season_entries(
                 weekday: get_weekday(&base),
                 name_cn: m.and_then(|v| v.name_cn.clone()),
                 bangumi_id,
+                confidence: m
+                    .map(|v| v.confidence)
+                    .unwrap_or(NextSeasonMatchConfidence::High),
+                match_resolved: m.is_some(),
+                candidates: m.map(|v| v.candidates.clone()).unwrap_or_default(),
                 base,
             }
         })
@@ -983,6 +1178,7 @@ pub struct NextSeasonPage {
     dirty_on_activate: bool,
     last_route: Route,
     last_filter_scope: (String, String),
+    last_match_revision: u64,
     last_shortcut_key: Option<NextSeasonShortcutKey>,
 
     shortcut_handle: ShortcutRegistrationHandle<crate::keymap::GpuiShortcutHandler>,
@@ -992,9 +1188,13 @@ impl NextSeasonPage {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let keymap = app_state.read(cx).keymap().clone();
         let shortcut_handle = ShortcutRegistrationHandle::new(keymap);
-        let (initial_route, initial_params) = {
+        let (initial_route, initial_params, initial_match_rev) = {
             let state = app_state.read(cx);
-            (state.route().clone(), state.route_params().clone())
+            (
+                state.route().clone(),
+                state.route_params().clone(),
+                state.next_season_match_revision(),
+            )
         };
 
         cx.observe(&app_state, |this, app_state, cx| {
@@ -1024,6 +1224,7 @@ impl NextSeasonPage {
                 initial_params.next_season_filter,
                 initial_params.next_season_weekday,
             ),
+            last_match_revision: initial_match_rev,
             last_shortcut_key: None,
             shortcut_handle,
         };
@@ -1060,8 +1261,68 @@ impl NextSeasonPage {
         });
     }
 
+    fn open_match_picker_for_entry(&self, entry: &SeasonEntry, cx: &mut Context<Self>) {
+        let season_info = get_next_season_info();
+        let min_air_date = season_min_air_date(season_info.season_year, &season_info.season);
+        let target = BangumiMatchPickerTarget {
+            anilist_id: entry.base.id,
+            anilist_title_native: entry.base.title.native.clone(),
+            anilist_title_romaji: entry.base.title.romaji.clone(),
+            min_air_date,
+            current_bangumi_id: entry.bangumi_id,
+            confidence: entry.confidence,
+            candidates: entry.candidates.clone(),
+        };
+        self.app_state.update(cx, |state, cx| {
+            state.open_bangumi_match_picker(target, cx);
+        });
+    }
+
+    fn apply_manual_match_update(&mut self, anilist_id: u64, record: &NextSeasonBangumiMatch) {
+        let Some(ref mut entries) = self.entries else {
+            return;
+        };
+        let mut changed = false;
+        for entry in entries.iter_mut() {
+            if entry.base.id == anilist_id {
+                entry.bangumi_id = record.bangumi_id;
+                entry.name_cn = record.name_cn.clone();
+                entry.confidence = record.confidence;
+                entry.match_resolved = true;
+                entry.candidates = record.candidates.clone();
+                if let Some(picked) = record
+                    .bangumi_id
+                    .and_then(|bid| record.candidates.iter().find(|c| c.id == bid))
+                    && !is_useful_image_url(Some(&entry.base.cover))
+                    && is_useful_image_url(Some(&picked.cover))
+                {
+                    entry.base.cover = picked.cover.clone();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.entries_revision = self.entries_revision.wrapping_add(1);
+            self.keyword_cache.remove(&anilist_id);
+            self.filtered_cache = None;
+        }
+    }
+
     fn handle_app_state_change(&mut self, app_state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let route = app_state.read(cx).route().clone();
+        let (route, match_rev, manual_update) = {
+            let state = app_state.read(cx);
+            let rev = state.next_season_match_revision();
+            let update = (rev != self.last_match_revision)
+                .then(|| state.last_manual_next_season_match().cloned())
+                .flatten();
+            (state.route().clone(), rev, update)
+        };
+        if match_rev != self.last_match_revision {
+            self.last_match_revision = match_rev;
+            if let Some((anilist_id, record)) = manual_update {
+                self.apply_manual_match_update(anilist_id, &record);
+            }
+        }
 
         if route != Route::NextSeason {
             if self.last_route == Route::NextSeason && self.last_shortcut_key.take().is_some() {
@@ -1461,6 +1722,9 @@ impl NextSeasonPage {
         let item_palette = focused_item.clone();
         let weak_palette = cx.entity().downgrade();
 
+        let item_match = focused_item.clone();
+        let weak_match = cx.entity().downgrade();
+
         let state_enter = self.app_state.clone();
         let item_enter = focused_item;
 
@@ -1470,6 +1734,27 @@ impl NextSeasonPage {
         let weak_down = cx.entity().downgrade();
 
         let bindings = vec![
+            GpuiShortcutBinding::new(
+                ShortcutSpec::key("m")
+                    .with_mod(true)
+                    .stop_propagation(true)
+                    .when(move |_| item_count > 0),
+                Rc::new(move |_, _, cx| {
+                    if let Some(ref item) = item_match {
+                        let aid = item.anilist_id;
+                        let _ = weak_match.update(cx, |this, cx| {
+                            if let Some(entry) = this
+                                .entries
+                                .as_ref()
+                                .and_then(|list| list.iter().find(|e| e.base.id == aid))
+                                .cloned()
+                            {
+                                this.open_match_picker_for_entry(&entry, cx);
+                            }
+                        });
+                    }
+                }),
+            ),
             GpuiShortcutBinding::new(
                 ShortcutSpec::key("k")
                     .with_mod(true)
@@ -1535,9 +1820,9 @@ impl NextSeasonPage {
                                 );
                             });
                         } else {
-                            state_palette
-                                .read(cx)
-                                .show_toast(ToastRequest::error("该条目暂未匹配到 Bangumi，无法修改收藏状态"));
+                            state_palette.read(cx).show_toast(ToastRequest::error(
+                                "暂未匹配到 Bangumi，按 Ctrl+M 手动选择条目",
+                            ));
                         }
                     }
                 }),
@@ -1691,6 +1976,62 @@ impl NextSeasonPage {
         if let Some(ctype) = collection_status {
             row = row.accessory(subject_tag(ctype.label()));
         }
+        if item.match_resolved && item.confidence == NextSeasonMatchConfidence::Low {
+            let (badge_text, is_amber) = if item.bangumi_id.is_some() {
+                ("待确认", true)
+            } else if !item.candidates.is_empty() {
+                ("待匹配", true)
+            } else {
+                ("未匹配", false)
+            };
+            let entry_for_badge = item.clone();
+            let weak_badge = cx.entity().downgrade();
+            let badge = div()
+                .id(("next-season-match-badge", item.base.id))
+                .px_1p5()
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .bg(if is_amber {
+                    hex_alpha(0xf59e0b, 0.16)
+                } else {
+                    RaycastTokens::panel()
+                })
+                .border_1()
+                .border_color(if is_amber {
+                    hex_alpha(0xf59e0b, 0.35)
+                } else {
+                    RaycastTokens::line()
+                })
+                .hover(move |s| {
+                    s.bg(if is_amber {
+                        hex_alpha(0xf59e0b, 0.28)
+                    } else {
+                        RaycastTokens::hover()
+                    })
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_badge.update(cx, |this, cx| {
+                        this.focused_index = idx;
+                        this.open_match_picker_for_entry(&entry_for_badge, cx);
+                    });
+                })
+                .child(
+                    Label::new(badge_text)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_amber {
+                            hex(0xf59e0b)
+                        } else {
+                            RaycastTokens::fg_tertiary()
+                        }),
+                );
+            row = row.accessory(badge);
+        }
         if let Some(eps) = item.base.episodes
             && eps > 0
         {
@@ -1765,11 +2106,16 @@ impl Render for NextSeasonPage {
         let season_info = get_next_season_info();
         let season_label = season_info.label;
 
-        let (is_active_route, filter_text, filter_weekday, copy_with_season) = {
+        let (is_active_route, overlay_open, filter_text, filter_weekday, copy_with_season) = {
             let state = self.app_state.read(cx);
             let params = state.route_params();
             (
                 *state.route() == Route::NextSeason,
+                state.is_filter_palette_open()
+                    || state.is_collection_palette_open()
+                    || state.is_bangumi_match_picker_open()
+                    || state.is_proxy_modal_open()
+                    || state.is_sync_queue_expanded(),
                 params.next_season_filter.clone(),
                 params.next_season_weekday.clone(),
                 state.config().general.copy_title_with_season,
@@ -1992,7 +2338,7 @@ impl Render for NextSeasonPage {
             &displayed_meta,
             is_filtering,
             copy_with_season,
-            is_active_route,
+            is_active_route && !overlay_open,
             cx,
         );
 
@@ -2041,6 +2387,9 @@ mod tests {
             weekday: get_weekday(&base),
             name_cn: name_cn.map(str::to_string),
             bangumi_id,
+            confidence: NextSeasonMatchConfidence::High,
+            match_resolved: true,
+            candidates: Vec::new(),
             base,
         }
     }
@@ -2317,5 +2666,136 @@ mod tests {
         )
         .expect("should match normalized TBA title");
         assert_eq!(tba_hit.id, 738315);
+    }
+
+    #[test]
+    fn evaluate_bangumi_candidates_classifies_high_low_ambiguous_and_unmatched() {
+        let min_date = season_min_air_date(2027, "WINTER");
+        let make_sub = |id: u64, name: &str, name_cn: &str, date: &str| Subject {
+            id,
+            name: name.to_string(),
+            name_cn: name_cn.to_string(),
+            date: date.to_string(),
+            ..Default::default()
+        };
+
+        // 1. 高相似度唯一命中 -> High
+        let high_list = [
+            make_sub(5001, "葬送のフリーレン 第2期", "葬送的芙莉莲 第二季", "2027-01-10"),
+            make_sub(5001, "葬送のフリーレン 第2期", "葬送的芙莉莲 第二季", "2027-01-10"),
+            make_sub(5002, "全く別の作品", "完全不同的作品", "2027-01-11"),
+        ];
+        let high_eval = evaluate_bangumi_candidates(
+            "葬送のフリーレン 第2期",
+            "Sousou no Frieren 2nd Season",
+            &min_date,
+            &high_list,
+            false,
+        );
+        assert_eq!(high_eval.confidence, NextSeasonMatchConfidence::High);
+        assert_eq!(high_eval.matched.map(|s| s.id), Some(5001));
+        assert_eq!(high_eval.candidates.len(), 2); // 自动去重
+
+        // 2. 中等相似度（0.65..0.85）-> Low，给出暂定命中并保留候选列表
+        let med_list = [make_sub(
+            6001,
+            "魔導具師ダリヤはうつむかない 新章特別編",
+            "魔导具师达莉娅永不妥协 新章特别篇",
+            "2027-01-15",
+        )];
+        let med_eval = evaluate_bangumi_candidates(
+            "魔導具師ダリヤはうつむかない",
+            "",
+            &min_date,
+            &med_list,
+            false,
+        );
+        assert_eq!(med_eval.confidence, NextSeasonMatchConfidence::Low);
+        assert_eq!(med_eval.matched.map(|s| s.id), Some(6001));
+        assert_eq!(med_eval.candidates.len(), 1);
+        assert!(
+            (65..85).contains(&med_eval.candidates[0].similarity_pct),
+            "expected medium similarity, got {}",
+            med_eval.candidates[0].similarity_pct
+        );
+
+        // 3. 多候选分差过近（歧义）-> Low，且两个候选按序保留供用户挑选
+        let ambig_list = [
+            make_sub(7001, "異世界冒険譚 特別編 前編", "异世界冒险谭 前篇", "2027-01-08"),
+            make_sub(7002, "異世界冒険譚 特別編 後編", "异世界冒险谭 后篇", "2027-02-08"),
+        ];
+        let ambig_eval = evaluate_bangumi_candidates(
+            "異世界冒険譚 特別編",
+            "",
+            &min_date,
+            &ambig_list,
+            false,
+        );
+        assert_eq!(ambig_eval.confidence, NextSeasonMatchConfidence::Low);
+        assert_eq!(ambig_eval.matched.map(|s| s.id), Some(7001));
+        assert_eq!(ambig_eval.candidates.len(), 2);
+
+        // 4. 未达自动阈值或日期早于窗口 -> 不自动选中，但仍保留候选供用户手动选择
+        let unmatched_list = [
+            make_sub(408935, "ポールプリンセス!!", "钢管舞公主！！", "2023-01-13"),
+            make_sub(427360, "劇場版 ポールプリンセス!!", "剧场版 钢管舞公主!!", "2023-11-23"),
+        ];
+        let unmatched_eval = evaluate_bangumi_candidates(
+            "ポールプリンセス!! -Croix du Nord-",
+            "Pole Princess!!: Croix du Nord",
+            &min_date,
+            &unmatched_list,
+            true,
+        );
+        assert_eq!(unmatched_eval.confidence, NextSeasonMatchConfidence::Low);
+        assert!(unmatched_eval.matched.is_none());
+        assert_eq!(unmatched_eval.candidates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn manual_match_is_never_marked_stale_or_overwritten() {
+        let db = SqliteCache::open_in_memory().unwrap();
+        let manual = NextSeasonBangumiMatch {
+            query: "Original Query".to_string(),
+            bangumi_id: Some(999001),
+            name_cn: Some("用户手动选择的番".to_string()),
+            confidence: NextSeasonMatchConfidence::Manual,
+            candidates: vec![NextSeasonBangumiCandidate {
+                id: 999001,
+                name: "Manual Anime".to_string(),
+                name_cn: "用户手动选择的番".to_string(),
+                date: "2027-01-01".to_string(),
+                cover: String::new(),
+                similarity_pct: 55,
+            }],
+        };
+        let key = next_season_match_cache_key(888);
+        // 写入 60 天前的手动记录（超过 30 天自动 TTL）
+        let now_ms = 1_800_000_000_000i64;
+        let old_ts = now_ms - 1000 * 60 * 60 * 24 * 60;
+        db.write_cached_value_at(&key, &manual, old_ts).unwrap();
+
+        let item = NextSeasonItem {
+            id: 888,
+            title: NextSeasonTitle {
+                native: "Changed Title".to_string(),
+                romaji: "Changed Romaji".to_string(),
+            },
+            format: "TV".to_string(),
+            ..Default::default()
+        };
+
+        let client = Arc::new(BangumiClient::new(
+            Arc::new(bangumini_core::api::ProxyHolder::new(None)),
+            Arc::new(bangumini_core::api::NoAuthProvider),
+        ));
+        let (entries, needs_refresh) =
+            resolve_next_season_entries(&db, client, &[item], "2026-07-05", false, now_ms).await;
+        assert!(!needs_refresh, "manual match should never trigger auto refresh");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].bangumi_id, Some(999001));
+        assert_eq!(entries[0].name_cn.as_deref(), Some("用户手动选择的番"));
+        assert_eq!(entries[0].confidence, NextSeasonMatchConfidence::Manual);
+        assert!(entries[0].match_resolved);
     }
 }

@@ -112,7 +112,47 @@ pub struct NextSeasonInfo {
     pub label: String,
 }
 
-/// AniList 新番与 Bangumi 条目匹配缓存（持久化于 `next-season-match-{anilistId}`）。
+/// AniList -> Bangumi 自动匹配置信度 / 来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextSeasonMatchConfidence {
+    /// 自动高置信度匹配（默认兼容旧缓存记录）
+    #[default]
+    High,
+    /// 自动匹配置信度较低，或未达自动阈值但可由用户手动挑选/确认
+    Low,
+    /// 用户手动选择或确认的匹配结果（后台刷新不会覆盖）
+    Manual,
+}
+
+/// Bangumi 匹配候选条目摘要（用于低置信度时供用户手动挑选）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextSeasonBangumiCandidate {
+    pub id: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(rename = "nameCn", default, deserialize_with = "null_default")]
+    pub name_cn: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub date: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub cover: String,
+    /// 与 AniList 标题的标准化相似度百分比（`0..=100`）
+    #[serde(rename = "similarityPct", default)]
+    pub similarity_pct: u8,
+}
+
+impl NextSeasonBangumiCandidate {
+    pub fn display_name(&self) -> &str {
+        if !self.name_cn.is_empty() {
+            &self.name_cn
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// AniList 新番与 Bangumi 条目匹配缓存（持久化于 `next-season-match-v3-{anilistId}`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NextSeasonBangumiMatch {
     pub query: String,
@@ -120,4 +160,8 @@ pub struct NextSeasonBangumiMatch {
     pub bangumi_id: Option<u64>,
     #[serde(rename = "nameCn")]
     pub name_cn: Option<String>,
+    #[serde(default)]
+    pub confidence: NextSeasonMatchConfidence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<NextSeasonBangumiCandidate>,
 }

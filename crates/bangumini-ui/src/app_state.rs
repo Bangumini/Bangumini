@@ -38,10 +38,11 @@ use bangumini_core::config::{
 };
 use bangumini_core::domain::airing_offset::AiringOffsets;
 use bangumini_core::models::{
-    AiringCacheRecord, CalendarItem, CollectionType, CompleteProgressTaskPayload,
+    AiringCacheRecord, BangumiImage, CalendarItem, CollectionType, CompleteProgressTaskPayload,
     DEFAULT_SHORTCUT_ACCELERATOR, Episode, EpisodeScheduleCache, MAX_UI_FONT_SIZE_PX,
-    MIN_UI_FONT_SIZE_PX, NativeConfig, OffsetSyncConfig, OffsetSyncPhase, OffsetSyncStatus,
-    PagedResponse, ProxyConfig, SetCollectionTypeTaskPayload, SetProgressTaskPayload, Subject,
+    MIN_UI_FONT_SIZE_PX, NativeConfig, NextSeasonBangumiCandidate, NextSeasonBangumiMatch,
+    NextSeasonMatchConfidence, OffsetSyncConfig, OffsetSyncPhase, OffsetSyncStatus, PagedResponse,
+    ProxyConfig, SetCollectionTypeTaskPayload, SetProgressTaskPayload, Subject, SubjectType,
     UserCollection,
 };
 use bangumini_core::offset_sync::{
@@ -177,6 +178,18 @@ pub struct CollectionPaletteTarget {
     pub subject_title: String,
     pub current_type: Option<CollectionType>,
     pub subject_preview: Option<Subject>,
+}
+
+/// 下季度页 AniList -> Bangumi 手动匹配选择弹窗的目标条目上下文。
+#[derive(Debug, Clone)]
+pub struct BangumiMatchPickerTarget {
+    pub anilist_id: u64,
+    pub anilist_title_native: String,
+    pub anilist_title_romaji: String,
+    pub min_air_date: String,
+    pub current_bangumi_id: Option<u64>,
+    pub confidence: NextSeasonMatchConfidence,
+    pub candidates: Vec<NextSeasonBangumiCandidate>,
 }
 
 /// UI 通知应用壳层 (`bangumini-app`) 执行的平台命令。
@@ -479,6 +492,9 @@ pub struct AppState {
     filter_palette_index: usize,
     collection_palette_target: Option<CollectionPaletteTarget>,
     collection_palette_index: usize,
+    bangumi_match_picker: Option<BangumiMatchPickerTarget>,
+    next_season_match_revision: u64,
+    last_manual_next_season_match: Option<(u64, NextSeasonBangumiMatch)>,
     proxy_modal_open: bool,
     fetching_count: usize,
     active_fetch_labels: Vec<&'static str>,
@@ -840,6 +856,9 @@ impl AppState {
             filter_palette_index: 0,
             collection_palette_target: None,
             collection_palette_index: 2,
+            bangumi_match_picker: None,
+            next_season_match_revision: 0,
+            last_manual_next_season_match: None,
             proxy_modal_open: false,
             fetching_count: 0,
             active_fetch_labels: Vec::new(),
@@ -1448,6 +1467,7 @@ impl AppState {
         }
         self.filter_palette_open = false;
         self.collection_palette_target = None;
+        self.bangumi_match_picker = None;
         cx.notify();
     }
 
@@ -1462,6 +1482,7 @@ impl AppState {
         self.filter_palette_open = false;
         self.filter_palette_index = 0;
         self.collection_palette_target = None;
+        self.bangumi_match_picker = None;
         cx.notify();
     }
 
@@ -1737,10 +1758,101 @@ impl AppState {
                 .position(|o| o.value == cfg.current_value)
                 .unwrap_or(0);
             self.collection_palette_target = None;
+            self.bangumi_match_picker = None;
             self.filter_palette_index = idx;
             self.filter_palette_open = true;
             cx.notify();
         }
+    }
+
+    pub fn is_bangumi_match_picker_open(&self) -> bool {
+        self.bangumi_match_picker.is_some()
+    }
+
+    pub fn bangumi_match_picker_target(&self) -> Option<&BangumiMatchPickerTarget> {
+        self.bangumi_match_picker.as_ref()
+    }
+
+    pub fn open_bangumi_match_picker(
+        &mut self,
+        target: BangumiMatchPickerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_palette_open = false;
+        self.collection_palette_target = None;
+        self.bangumi_match_picker = Some(target);
+        cx.notify();
+    }
+
+    pub fn close_bangumi_match_picker(&mut self, cx: &mut Context<Self>) {
+        if self.bangumi_match_picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn next_season_match_revision(&self) -> u64 {
+        self.next_season_match_revision
+    }
+
+    pub fn last_manual_next_season_match(&self) -> Option<&(u64, NextSeasonBangumiMatch)> {
+        self.last_manual_next_season_match.as_ref()
+    }
+
+    /// 持久化用户对下季度 AniList 条目手动选择/清除的 Bangumi 匹配，并通知下季度页立即刷新显示。
+    pub fn apply_manual_bangumi_match(
+        &mut self,
+        anilist_id: u64,
+        query: String,
+        candidate: Option<NextSeasonBangumiCandidate>,
+        subject_preview: Option<Subject>,
+        candidates: Vec<NextSeasonBangumiCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut stored_candidates = candidates;
+        if let Some(ref picked) = candidate {
+            stored_candidates.retain(|c| c.id != picked.id);
+            stored_candidates.insert(0, picked.clone());
+            stored_candidates.truncate(6);
+
+            let preview = subject_preview.unwrap_or_else(|| Subject {
+                id: picked.id,
+                name: picked.name.clone(),
+                name_cn: picked.name_cn.clone(),
+                subject_type: SubjectType::Anime,
+                images: BangumiImage {
+                    common: picked.cover.clone(),
+                    small: picked.cover.clone(),
+                    ..Default::default()
+                },
+                date: picked.date.clone(),
+                ..Default::default()
+            });
+            let _ = self.db.write_cached_subject_preview(preview);
+        }
+
+        let record = NextSeasonBangumiMatch {
+            query,
+            bangumi_id: candidate.as_ref().map(|c| c.id),
+            name_cn: candidate.as_ref().map(|c| c.display_name().to_string()),
+            confidence: NextSeasonMatchConfidence::Manual,
+            candidates: stored_candidates,
+        };
+        let key = crate::pages::next_season::next_season_match_cache_key(anilist_id);
+        let _ = self.db.write_cached_value(&key, &record);
+
+        self.bangumi_match_picker = None;
+        self.last_manual_next_season_match = Some((anilist_id, record.clone()));
+        self.next_season_match_revision = self.next_season_match_revision.wrapping_add(1);
+
+        if let Some(picked) = candidate {
+            self.show_toast(ToastRequest::success(format!(
+                "已匹配：{}",
+                picked.display_name()
+            )));
+        } else {
+            self.show_toast(ToastRequest::success("已清除 Bangumi 匹配"));
+        }
+        cx.notify();
     }
 
     pub fn is_collection_palette_open(&self) -> bool {
@@ -1773,6 +1885,7 @@ impl AppState {
             .position(|(t, _, _)| *t == current)
             .unwrap_or(2);
         self.filter_palette_open = false;
+        self.bangumi_match_picker = None;
         self.collection_palette_index = idx;
         self.collection_palette_target = Some(target);
         cx.notify();
@@ -3320,6 +3433,9 @@ impl AppState {
             filter_palette_index: 0,
             collection_palette_target: None,
             collection_palette_index: 2,
+            bangumi_match_picker: None,
+            next_season_match_revision: 0,
+            last_manual_next_season_match: None,
             proxy_modal_open: false,
             fetching_count: 0,
             active_fetch_labels: Vec::new(),
